@@ -50,6 +50,27 @@
 
         routeros-deploy-selftest = pkgs.declarative-routeros.deploySelftest;
 
+        # Which RouterOS a vm test boots, decided from the record alone, so this
+        # needs no image and no vm.
+        chr-for-chassis =
+          let
+            inherit (pkgs.declarative-routeros) chrs;
+            recorded = {
+              version = "7.21";
+              chr = {
+                url = "https://download.mikrotik.com/routeros/7.21/chr-7.21-arm64.img.zip";
+                sha256 = "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17";
+              };
+            };
+            unrecorded = { version = "7.11beta4"; chr = null; };
+            downloadedBeforeRecordsNamedOne = { version = "7.11beta4"; };
+            versionFor = described: (chrs.forChassis described).version;
+          in
+          assert versionFor recorded == "7.21";
+          assert versionFor unrecorded == chrs.default.version;
+          assert versionFor downloadedBeforeRecordsNamedOne == chrs.default.version;
+          pkgs.runCommand "chr-for-chassis" { } "touch $out";
+
         hopinion = hopinionPkgs.hopinion.makeHopinionCheck {
           src = ./.;
           packages = [ "routeros-check" ];

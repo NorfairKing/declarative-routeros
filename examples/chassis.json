@@ -1,11 +1,15 @@
 {
   "boardName": "Example-3G",
   "architectureName": "arm64",
-  "version": "7.21",
+  "version": "7.25.1",
   "interfaces": [
     "ether1",
     "ether2",
     "ether3"
   ],
-  "serialPorts": 1
+  "serialPorts": 1,
+  "chr": {
+    "url": "https://download.mikrotik.com/routeros/7.25.1/chr-7.25.1-arm64.img.zip",
+    "sha256": "205e8408c61eeb0da7554e81b7ec508294b54b6d1a66d7e90fa57cd3f123a77e"
+  }
 }

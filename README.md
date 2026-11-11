@@ -116,6 +116,12 @@ nix run .#deploy-router.download     # reads the router into the record
 nix run .#deploy-router.import-rest  # imports the second half, no reset
 ```
 
+The vm test boots the router's own version of RouterOS when it can.
+`download` records which image that is in `chassis.json`, from the checksum
+MikroTik publishes next to it. A router whose version has no arm64 image, or a
+record downloaded before records named one, gets a newer RouterOS instead, and
+the vm test says that the two differ.
+
 `.download` is built from the tool and the address, and from no configuration,
 so it is there when the checks refuse the file. That is when you need it: a
 router that has changed since the checks read it is one the deployment stops
