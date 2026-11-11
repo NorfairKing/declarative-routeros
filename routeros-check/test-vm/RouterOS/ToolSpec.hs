@@ -18,7 +18,7 @@ import qualified Data.Text.IO as TIO
 import Network.Socket
 import Path
 import Path.IO
-import RouterOS.Check.File (writeFileAsUtf8)
+import RouterOS.Check.File (readFileAsUtf8, writeFileAsUtf8)
 import System.Environment (getEnvironment, lookupEnv)
 import System.Exit
 import System.IO
@@ -96,6 +96,44 @@ spec = withoutTimeout $
               when (not ("there-is-no-such-half.rsc" `isInfixOf` output)) $
                 expectationFailure
                   (unlines ["it stopped, but not over the missing half:", output])
+
+      -- The checks pass a word the router has never used when it is marked
+      -- untried, and the vm may run another RouterOS than the router, so the
+      -- router is the only one left to ask.
+      it "refuses, before resetting, a half the router cannot compile" $ \router -> do
+        halves <- checkedHalvesOf [reldir|reachable|]
+        withSystemTempDir "routeros-applied" $ \record -> do
+          shouldSucceed "reading the router first"
+            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+          let rest = record </> [relfile|unknown-parameter.rsc|]
+          writeFileAsUtf8 rest $
+            T.unlines
+              [ "/ip firewall filter",
+                "add action=accept chain=input no-such-parameter=yes"
+              ]
+          settings <-
+            settingsFor
+              router
+              record
+              (halves </> [relfile|prefix.rsc|])
+              rest
+              record
+          exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+          (code, output) <-
+            tool ["router", "--settings", fromAbsFile settings, "--yes"]
+          case code of
+            ExitSuccess ->
+              expectationFailure (unlines ["it deployed a half the router cannot compile:", output])
+            ExitFailure _ ->
+              when (not ("no-such-parameter" `isInfixOf` output)) $
+                expectationFailure
+                  (unlines ["it stopped, but without naming what the router does not know:", output])
+          withSystemTempDir "routeros-after" $ \recordAfter -> do
+            shouldSucceed "reading the router afterwards"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
+            exportAfter <- readFileAsUtf8 (recordAfter </> [relfile|export.rsc|])
+            when (exportAfter /= exportBefore) $
+              expectationFailure (unlines ["it changed the router anyway:", T.unpack exportAfter])
 
       it "refuses a router that is not the one the checks read" $ \router -> do
         halves <- checkedHalvesOf [reldir|reachable|]
