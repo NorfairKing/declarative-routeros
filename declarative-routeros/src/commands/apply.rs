@@ -146,8 +146,8 @@ pub fn command(
     download::command_with(session_settings, recorded)?;
     report::good("recorded");
 
-    // After recording, whatever this finds: the router has changed either way,
-    // and the record is what the next deployment's checks read.
+    // Record first: the router has changed whatever this finds, and the next
+    // deployment's checks read the record.
     report::step("looking up every command of the configuration in what was recorded");
     if !postflight::postflight(
         &[apply_settings.prefix.clone(), apply_settings.rest.clone()],
