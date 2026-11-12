@@ -204,7 +204,11 @@ fn download_chassis(session: &ssh2::Session, chassis_file: &Path) -> Result<(), 
 
     let architecture_name = parse_word(&architecture_name);
     let version = parse_word(&version);
-    let chr = chr_image_for(architecture_name, version);
+    // Once recorded, the image of a version stays recorded, so a download
+    // that cannot reach MikroTik does not change which RouterOS a vm boots.
+    let previous = std::fs::read_to_string(chassis_file).unwrap_or_default();
+    let chr = chr_already_recorded(&previous, architecture_name, version)
+        .unwrap_or_else(|| chr_image_for(architecture_name, version));
 
     let chassis = json!({
         "boardName": parse_word(&board_name),
@@ -219,6 +223,21 @@ fn download_chassis(session: &ssh2::Session, chassis_file: &Path) -> Result<(), 
     written.push('\n');
     write_file_locally(chassis_file, written.as_bytes());
     Ok(())
+}
+
+/// What an earlier record of the same RouterOS named, if it named an image.
+fn chr_already_recorded(
+    previous: &str,
+    architecture: &str,
+    version: &str,
+) -> Option<serde_json::Value> {
+    let previous: serde_json::Value = serde_json::from_str(previous).ok()?;
+    let chr = previous.get("chr")?;
+    let same = previous.get("architectureName")?.as_str()? == architecture
+        && previous.get("version")?.as_str()? == version
+        && chr.get("url")?.is_string()
+        && chr.get("sha256")?.is_string();
+    same.then(|| chr.clone())
 }
 
 /// The image a vm test can boot to stand in for this router: the same RouterOS
@@ -384,13 +403,64 @@ mod tests {
     #[test]
     fn refuses_a_checksum_of_some_other_file() {
         let url = "https://download.mikrotik.com/routeros/7.21/chr-7.21-arm64.img.zip";
-        assert!(parse_checksum(
-            "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17  chr-7.21.img.zip\n",
-            url
-        )
-        .is_err());
-        assert!(parse_checksum("<html>Not Found</html>", url).is_err());
-        assert!(parse_checksum("", url).is_err());
+        assert_eq!(
+            parse_checksum(
+                "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17  chr-7.21.img.zip\n",
+                url
+            ),
+            Err("expected a sha256 of chr-7.21-arm64.img.zip, got \"7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17  chr-7.21.img.zip\"".to_string())
+        );
+        assert_eq!(
+            parse_checksum("<html>Not Found</html>", url),
+            Err("expected a sha256 of chr-7.21-arm64.img.zip, got \"<html>Not Found</html>\"".to_string())
+        );
+        assert_eq!(
+            parse_checksum("", url),
+            Err("expected a sha256 of chr-7.21-arm64.img.zip, got \"\"".to_string())
+        );
+    }
+
+    const RECORDED: &str = r#"{
+  "architectureName": "arm64",
+  "version": "7.21",
+  "chr": {
+    "url": "https://download.mikrotik.com/routeros/7.21/chr-7.21-arm64.img.zip",
+    "sha256": "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17"
+  }
+}"#;
+
+    #[test]
+    fn keeps_the_image_recorded_for_the_same_routeros() {
+        assert_eq!(
+            chr_already_recorded(RECORDED, "arm64", "7.21"),
+            Some(json!({
+                "url": "https://download.mikrotik.com/routeros/7.21/chr-7.21-arm64.img.zip",
+                "sha256": "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17"
+            }))
+        );
+    }
+
+    #[test]
+    fn keeps_no_image_recorded_for_another_routeros() {
+        assert_eq!(chr_already_recorded(RECORDED, "arm64", "7.25.1"), None);
+        assert_eq!(chr_already_recorded(RECORDED, "arm", "7.21"), None);
+    }
+
+    #[test]
+    fn keeps_nothing_from_a_record_that_named_no_image() {
+        assert_eq!(
+            chr_already_recorded(
+                r#"{"architectureName": "arm64", "version": "7.21", "chr": null}"#,
+                "arm64",
+                "7.21"
+            ),
+            None
+        );
+        assert_eq!(
+            chr_already_recorded(r#"{"architectureName": "arm64", "version": "7.21"}"#, "arm64", "7.21"),
+            None
+        );
+        assert_eq!(chr_already_recorded("", "arm64", "7.21"), None);
     }
 
     #[test]
