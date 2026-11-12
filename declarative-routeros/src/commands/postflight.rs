@@ -125,20 +125,42 @@ fn commands_in(file: &Path, text: &str) -> Vec<Command> {
     commands
 }
 
-/// The menu and the rest of a line that names its menu and carries a command:
-/// the verb is the word before the first argument, or a last word that can only
-/// be a verb.
-/// None for a line that is only a menu.
+/// The menu and the rest of a line that names its menu and carries a command,
+/// whose verb is the first word that is one, or None for a line that is only a
+/// menu.
+/// An unnamed argument like the `ether1` of `set ether1 mtu=1500` comes after
+/// the verb, so the first command word is the verb and not the last word before
+/// an argument.
 fn on_menu_line(words: &[String]) -> Option<(String, Vec<String>)> {
-    let verb = match words.iter().position(|word| word.contains('=')) {
-        Some(first_argument) => first_argument.checked_sub(1)?,
-        None => match words.last()?.as_str() {
-            "add" | "set" | "remove" => words.len() - 1,
-            _ => return None,
-        },
-    };
+    let verb = words
+        .iter()
+        .position(|word| COMMAND_WORDS.contains(&word.as_str()))?;
     Some((words[..verb].join(" "), words[verb..].to_vec()))
 }
+
+/// The commands RouterOS menus have in common, none of which names a menu.
+const COMMAND_WORDS: &[&str] = &[
+    "add",
+    "comment",
+    "disable",
+    "edit",
+    "enable",
+    "export",
+    "find",
+    "get",
+    "import",
+    "monitor",
+    "move",
+    "print",
+    "reboot",
+    "remove",
+    "reset",
+    "reset-configuration",
+    "run",
+    "set",
+    "shutdown",
+    "unset",
+];
 
 /// An export wraps long lines with a trailing backslash, and the indent of the
 /// line after it is part of nothing.
@@ -416,6 +438,22 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_verb_on_the_line_of_its_menu_is_the_first_command_word() {
+        assert_eq!(
+            on_menu_line(&words_of("interface ethernet set ether1 mtu=1500")),
+            Some((
+                "interface ethernet".to_string(),
+                vec!["set".to_string(), "ether1".to_string(), "mtu=1500".to_string()]
+            ))
+        );
+        assert_eq!(
+            on_menu_line(&words_of("system reboot")),
+            Some(("system".to_string(), vec!["reboot".to_string()]))
+        );
+        assert_eq!(on_menu_line(&words_of("ip firewall nat")), None);
     }
 
     #[test]
