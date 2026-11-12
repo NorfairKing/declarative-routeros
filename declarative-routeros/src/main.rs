@@ -8,6 +8,7 @@ mod session;
 use crate::commands::download::{self, DownloadFlags};
 use crate::commands::import::{self, ImportFlags};
 use crate::commands::postflight::{self, PostflightFlags};
+use crate::commands::preflight::{self, PreflightFlags};
 use crate::commands::reset_into::{self, ResetIntoFlags};
 use crate::commands::router::{self, RouterFlags};
 use crate::commands::settle::{self, SettleFlags};
@@ -31,6 +32,8 @@ enum Command {
     Import(ImportFlags),
     /// Say which commands of a configuration a recorded export does not have
     Postflight(PostflightFlags),
+    /// Ask the router whether it can compile every command in a file, running none
+    Preflight(PreflightFlags),
     /// Connect and run :put ready until the router answers
     Wait(WaitFlags),
     /// Read /export until it has no error comments
@@ -56,6 +59,7 @@ fn main() -> Result<(), ssh2::Error> {
         Command::ResetInto(flags) => reset_into::command(flags),
         Command::Import(flags) => import::command(flags),
         Command::Postflight(flags) => postflight::command(flags),
+        Command::Preflight(flags) => preflight::command(flags),
         Command::Wait(flags) => wait::command(flags),
         Command::Settle(flags) => settle::command(flags),
         Command::Router(flags) => router::command(flags),
