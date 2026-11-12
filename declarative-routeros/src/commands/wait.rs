@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use clap::Args;
 
 use crate::report;
-use crate::session::{combine_to_session_settings, try_capture_command_remotely, try_connect, SessionFlags, SessionSettings};
+use crate::session::{combine_to_session_settings, try_capture_command_remotely, try_probe, SessionFlags, SessionSettings};
 
 #[derive(Debug, Clone, Args)]
 pub struct WaitFlags {
@@ -87,7 +87,7 @@ fn has_rebooted(uptime_before: Duration, since: Duration, uptime_now: Duration) 
 }
 
 pub fn uptime(settings: &SessionSettings) -> Result<Duration, String> {
-    let session = try_connect(settings)?;
+    let session = try_probe(settings)?;
     uptime_over(&session)
 }
 
@@ -120,7 +120,7 @@ fn parse_uptime(text: &str) -> Option<Duration> {
 }
 
 fn answers(settings: &SessionSettings) -> Result<(), String> {
-    let session = try_connect(settings)?;
+    let session = try_probe(settings)?;
     let response = try_capture_command_remotely(&session, ":put ready").map_err(|complaint| {
         format!(
             "the router took the connection but not a command: {}",
