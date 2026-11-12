@@ -40,6 +40,7 @@
 
         inherit (pkgs.declarative-routeros) routeros-check;
         routeros-vmtest-selftest = pkgs.declarative-routeros.vmtestSelftest;
+        update-chr-images = pkgs.callPackage ./nix/update-chr-images.nix { };
       };
 
       checks.${system} = {
@@ -54,21 +55,15 @@
         # needs no image and no vm.
         chr-for-chassis =
           let
-            inherit (pkgs.declarative-routeros) chrs;
-            recorded = {
-              version = "7.21";
-              chr = {
-                url = "https://download.mikrotik.com/routeros/7.21/chr-7.21-arm64.img.zip";
-                sha256 = "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17";
-              };
-            };
-            unrecorded = { version = "7.11beta4"; chr = null; };
-            downloadedBeforeRecordsNamedOne = { version = "7.11beta4"; };
-            versionFor = described: (chrs.forChassis described).version;
+            nearest = pkgs.declarative-routeros.chrs.nearestIn [ "7.15" "7.15.1" "7.21" "7.25.1" ];
           in
-          assert versionFor recorded == "7.21";
-          assert versionFor unrecorded == chrs.default.version;
-          assert versionFor downloadedBeforeRecordsNamedOne == chrs.default.version;
+          assert nearest "7.21" == "7.21";
+          assert nearest "7.11beta4" == "7.15";
+          assert nearest "7.15beta2" == "7.15";
+          assert nearest "7.15.1" == "7.15.1";
+          assert nearest "7.16" == "7.21";
+          assert nearest "7.21rc1" == "7.21";
+          assert nearest "7.26beta2" == "7.25.1";
           pkgs.runCommand "chr-for-chassis" { } "touch $out";
 
         hopinion = hopinionPkgs.hopinion.makeHopinionCheck {

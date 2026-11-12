@@ -25,7 +25,7 @@ let
   '';
 
   # Said out loud rather than refused, because MikroTik builds no CHR of some
-  # versions, and a record downloaded before records named an image has none.
+  # versions.
   # What covers the gap is routeros-check --export, since the words in an export
   # are the words the router itself accepts.
   aboutTheVersion =

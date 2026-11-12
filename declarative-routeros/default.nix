@@ -1,9 +1,6 @@
-{ lib
-, rustPlatform
+{ rustPlatform
 , pkg-config
 , openssl
-, makeWrapper
-, curl
 }:
 rustPlatform.buildRustPackage {
   pname = "declarative-routeros";
@@ -13,7 +10,6 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
-    makeWrapper
   ];
 
   buildInputs = [ openssl ];
@@ -21,11 +17,6 @@ rustPlatform.buildRustPackage {
   cargoLock = {
     lockFile = ./Cargo.lock;
   };
-
-  # `download` asks MikroTik for the checksum of the image a vm test boots.
-  postInstall = ''
-    wrapProgram $out/bin/declarative-routeros --prefix PATH : ${lib.makeBinPath [ curl ]}
-  '';
 
   meta.mainProgram = "declarative-routeros";
 }

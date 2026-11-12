@@ -116,12 +116,14 @@ nix run .#deploy-router.download     # reads the router into the record
 nix run .#deploy-router.import-rest  # imports the second half, no reset
 ```
 
-The vm test boots the router's own version of RouterOS when it can.
-`download` records which image that is in `chassis.json`, from the checksum
-MikroTik publishes next to it. A later download of the same version keeps
-it, so one without internet access changes nothing. A router whose version has
-no arm64 image, or a record downloaded before records named one, gets a newer
-RouterOS instead, and the vm test says that the two differ.
+The vm test boots the RouterOS in `chassis.json` when MikroTik builds an arm64
+image of it. Otherwise it boots the nearest one after it, which has every word
+the router has, and says that the two differ. MikroTik builds none before 7.15.
+The images it knows of are in `nix/chr-images.json`, which this refreshes:
+
+``` console
+nix run .#update-chr-images > nix/chr-images.json
+```
 
 `.download` is built from the tool and the address, and from no configuration,
 so it is there when the checks refuse the file. That is when you need it: a
