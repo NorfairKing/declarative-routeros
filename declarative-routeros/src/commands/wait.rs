@@ -44,7 +44,9 @@ pub fn wait_for(session_settings: SessionSettings) -> Result<(), ssh2::Error> {
 /// whole reboot.
 /// What does is its uptime, which a router that has not rebooted has had for
 /// at least as long as it had before plus the time since.
-/// No deadline, for the same reason as waiting for it to answer.
+/// A router that never resets, because it refused to or never got the
+/// command, would otherwise be waited for forever, so there is a deadline, far
+/// longer than a reboot takes even in an emulated vm.
 pub fn wait_for_reset(
     session_settings: &SessionSettings,
     uptime_before: Duration,
@@ -52,13 +54,17 @@ pub fn wait_for_reset(
 ) {
     let mut attempts = 1;
     loop {
+        // Measured to before the probe opens rather than to its answer, which
+        // the router gives later, so that the time the probe takes can only
+        // make a router that has rebooted look as if it has not.
+        let since = asked_at.elapsed();
         let reset = uptime(session_settings).and_then(|uptime| {
-            if has_rebooted(uptime_before, asked_at.elapsed(), uptime) {
+            if has_rebooted(uptime_before, since, uptime) {
                 Ok(())
             } else {
                 Err(format!(
-                    "up for {}s, so it has not reset yet",
-                    uptime.as_secs()
+                    "up for {}, so it has not reset yet",
+                    written_uptime(uptime)
                 ))
             }
         });
@@ -71,6 +77,14 @@ pub fn wait_for_reset(
                 ));
                 return;
             }
+            Err(complaint) if asked_at.elapsed() > RESET_DEADLINE => report::fatal(
+                "The router has not reset.",
+                &format!(
+                    "It had not rebooted {} minutes after it was told to reset: {}\nIt may still be on its old configuration, or reset later: look at it before deploying again.",
+                    RESET_DEADLINE.as_secs() / 60,
+                    complaint
+                ),
+            ),
             Err(complaint) => {
                 report::detail(&format!("attempt {}: {}", attempts, complaint));
                 attempts += 1;
@@ -80,8 +94,13 @@ pub fn wait_for_reset(
     }
 }
 
-/// Some slack for the time between reading the uptime and starting to count,
-/// far less than any reboot takes.
+const RESET_DEADLINE: Duration = Duration::from_secs(15 * 60);
+
+/// Whether a router that was up for `uptime_before` when it was told to reset
+/// has rebooted, given `since`, the time from then until the uptime it now
+/// reports was asked for, which the router reads after that.
+/// A router shows whole seconds of uptime, so one that has not rebooted may
+/// show up to a second less than it has had; the slack is more than that.
 fn has_rebooted(uptime_before: Duration, since: Duration, uptime_now: Duration) -> bool {
     uptime_now + Duration::from_secs(2) < uptime_before + since
 }
@@ -116,6 +135,25 @@ fn parse_uptime(text: &str) -> Option<Duration> {
             seconds + hours * 3600 + minutes * 60 + secs,
         )),
         _ => None,
+    }
+}
+
+/// As RouterOS writes it, leaving out weeks and days it does not have.
+fn written_uptime(uptime: Duration) -> String {
+    let seconds = uptime.as_secs();
+    let weeks = seconds / (7 * 24 * 3600);
+    let days = seconds / (24 * 3600) % 7;
+    let clock = format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60
+    );
+    match (weeks, days) {
+        (0, 0) => clock,
+        (0, days) => format!("{}d{}", days, clock),
+        (weeks, 0) => format!("{}w{}", weeks, clock),
+        (weeks, days) => format!("{}w{}d{}", weeks, days, clock),
     }
 }
 
@@ -180,5 +218,47 @@ mod tests {
             Duration::from_secs(40),
             Duration::from_secs(15)
         ));
+    }
+
+    #[test]
+    fn a_router_that_did_not_reboot_is_never_said_to_have() {
+        // The router reads its uptime some time before it is told to reset,
+        // and again some time after the probe is opened, and shows whole
+        // seconds of it.
+        fn did_not_reboot(
+            before_millis: u32,
+            until_asked_millis: u16,
+            since_millis: u32,
+            until_read_millis: u16,
+        ) -> bool {
+            let now_millis = u64::from(before_millis)
+                + u64::from(until_asked_millis)
+                + u64::from(since_millis)
+                + u64::from(until_read_millis);
+            !has_rebooted(
+                Duration::from_secs(u64::from(before_millis) / 1000),
+                Duration::from_millis(u64::from(since_millis)),
+                Duration::from_secs(now_millis / 1000),
+            )
+        }
+        quickcheck::quickcheck(did_not_reboot as fn(u32, u16, u32, u16) -> bool);
+    }
+
+    #[test]
+    fn an_uptime_reads_back_as_written() {
+        fn reads_back(seconds: u32) -> bool {
+            let uptime = Duration::from_secs(u64::from(seconds));
+            parse_uptime(&written_uptime(uptime)) == Some(uptime)
+        }
+        quickcheck::quickcheck(reads_back as fn(u32) -> bool);
+    }
+
+    #[test]
+    fn an_uptime_is_written_as_routeros_writes_it() {
+        assert_eq!(written_uptime(Duration::from_secs(34)), "00:00:34");
+        assert_eq!(
+            written_uptime(Duration::from_secs(9 * 24 * 3600 + 3 * 3600 + 4 * 60 + 5)),
+            "1w2d03:04:05"
+        );
     }
 }
