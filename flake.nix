@@ -40,7 +40,11 @@
 
         inherit (pkgs.declarative-routeros) routeros-check;
         routeros-vmtest-selftest = pkgs.declarative-routeros.vmtestSelftest;
-        update-chr-images = pkgs.callPackage ./nix/update-chr-images.nix { };
+      };
+
+      apps.${system}.update-chr-images = {
+        type = "app";
+        program = "${pkgs.declarative-routeros.routeros-check}/bin/update-chr-images";
       };
 
       checks.${system} = {
