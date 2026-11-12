@@ -105,9 +105,9 @@ struct Line {
     body: String,
 }
 
-// [check:tag ReadingOfAFile] The checker and the pre-flight each split a file
-// into what the router reads as one command.
-// When one learns a shape of line, consider whether the other needs it too.
+// [check:tag ReadingOfAFile] Each reader of a configuration file splits it into
+// what the router reads as one command.
+// When one learns a shape of line, consider whether the others need it too.
 fn lines_in(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut open: Option<Line> = None;
