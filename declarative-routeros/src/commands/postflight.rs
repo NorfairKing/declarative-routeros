@@ -83,9 +83,10 @@ fn comparable(command: &Command) -> bool {
     command.verb == "add" || command.verb == "set"
 }
 
-/// The same reading of a file as the checker's: a line starting with a slash
-/// opens a section, a line starting with a hash is a comment, and every other
-/// line is a command in the section above it.
+/// A line starting with a hash is a comment, a line starting with a slash is a
+/// menu the lines below are in, unless it carries a command of its own, and every
+/// other line is a command in the menu above it.
+// [check:ref ReadingOfAFile]
 fn commands_in(file: &Path, text: &str) -> Vec<Command> {
     let mut section = String::new();
     let mut commands = Vec::new();
@@ -94,11 +95,17 @@ fn commands_in(file: &Path, text: &str) -> Vec<Command> {
         if body.is_empty() || body.starts_with('#') {
             continue;
         }
-        if let Some(path) = body.strip_prefix('/') {
-            section = path.trim().to_string();
-            continue;
-        }
-        let mut words = words_of(body).into_iter();
+        let (in_section, rest) = match body.strip_prefix('/') {
+            Some(path) => match on_menu_line(&words_of(path)) {
+                Some((menu, rest)) => (menu, rest),
+                None => {
+                    section = path.trim().to_string();
+                    continue;
+                }
+            },
+            None => (section.clone(), words_of(body)),
+        };
+        let mut words = rest.into_iter();
         let verb = words.next().unwrap_or_default();
         let args = words
             .filter_map(|word| {
@@ -109,13 +116,28 @@ fn commands_in(file: &Path, text: &str) -> Vec<Command> {
         commands.push(Command {
             file: file.to_path_buf(),
             line,
-            section: section.clone(),
+            section: in_section,
             verb,
             args,
             text: body.to_string(),
         });
     }
     commands
+}
+
+/// The menu and the rest of a line that names its menu and carries a command:
+/// the verb is the word before the first argument, or a last word that can only
+/// be a verb.
+/// None for a line that is only a menu.
+fn on_menu_line(words: &[String]) -> Option<(String, Vec<String>)> {
+    let verb = match words.iter().position(|word| word.contains('=')) {
+        Some(first_argument) => first_argument.checked_sub(1)?,
+        None => match words.last()?.as_str() {
+            "add" | "set" | "remove" => words.len() - 1,
+            _ => return None,
+        },
+    };
+    Some((words[..verb].join(" "), words[verb..].to_vec()))
 }
 
 /// An export wraps long lines with a trailing backslash, and the indent of the
@@ -368,6 +390,31 @@ mod tests {
                 ],
                 text: "add chain=srcnat action=masquerade".to_string(),
             }]
+        );
+    }
+
+    #[test]
+    fn a_command_on_the_line_of_its_menu_is_looked_up_and_leaves_the_menu_alone() {
+        assert_eq!(
+            read("/ip firewall nat\n/tool netwatch add host=192.168.88.9\nadd chain=srcnat\n"),
+            vec![
+                Command {
+                    file: PathBuf::from("configuration.rsc"),
+                    line: 2,
+                    section: "tool netwatch".to_string(),
+                    verb: "add".to_string(),
+                    args: vec![("host".to_string(), "192.168.88.9".to_string())],
+                    text: "/tool netwatch add host=192.168.88.9".to_string(),
+                },
+                Command {
+                    file: PathBuf::from("configuration.rsc"),
+                    line: 3,
+                    section: "ip firewall nat".to_string(),
+                    verb: "add".to_string(),
+                    args: vec![("chain".to_string(), "srcnat".to_string())],
+                    text: "add chain=srcnat".to_string(),
+                },
+            ]
         );
     }
 
