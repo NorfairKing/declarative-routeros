@@ -40,37 +40,45 @@ pub fn preflight(
     script_file: &Path,
 ) -> Result<bool, ssh2::Error> {
     let text = String::from_utf8_lossy(&contents_of(script_file)).into_owned();
-    let commands = commands_in(&text);
+    let lines = lines_in(&text);
     report::detail(&format!(
-        "asking about {} command{} in {}",
-        commands.len(),
-        report::plural(commands.len()),
+        "asking about {} line{} in {}",
+        lines.len(),
+        report::plural(lines.len()),
         script_file.display()
     ));
     let session = connect(session_settings)?;
+    let mut section = String::new();
     let mut refused = 0;
-    for command in &commands {
-        let tokens = highlight(&session, &command.input);
+    for line in &lines {
+        let input = input_for(&section, &line.body);
+        let tokens = highlight(&session, &input);
         match verdict(&tokens) {
             Verdict::Compiles => (),
+            Verdict::Menu => section = section_after(&section, &line.body),
             Verdict::Error { byte } => {
                 refused += 1;
                 report::problem(&format!(
                     "{}:{}: the router does not know {}",
                     script_file.display(),
-                    command.line,
-                    word_at(&command.input, byte)
+                    line.number,
+                    word_at(&input, byte)
                 ));
-                report::detail(&command.input);
+                report::detail(&input);
             }
             Verdict::NoCommand => {
                 refused += 1;
+                // Still the menu the lines below were written for, so they are
+                // not refused again for being asked about in another one.
+                if line.body.starts_with('/') {
+                    section = section_after(&section, &line.body);
+                }
                 report::problem(&format!(
                     "{}:{}: the router has no such command",
                     script_file.display(),
-                    command.line
+                    line.number
                 ));
-                report::detail(&command.input);
+                report::detail(&input);
             }
         }
     }
@@ -86,43 +94,98 @@ pub fn preflight(
     }
 }
 
+/// What the router reads as one line: a physical line, with the lines a
+/// trailing backslash continues it onto, and with the rest of a block whose
+/// braces it opens.
 #[derive(Debug, PartialEq)]
-struct Command {
-    /// From one, as an editor counts them.
-    line: usize,
-    /// The command with the section it is in, since the highlighter is asked
-    /// about one line on its own.
-    input: String,
+struct Line {
+    /// Of its first physical line, from one, as an editor counts them.
+    number: usize,
+    /// Continuations joined, the lines of a block kept apart by newlines.
+    body: String,
 }
 
-/// The same reading of a file as the checker's: a line starting with a slash
-/// opens a section, a line starting with a hash is a comment, and every other
-/// line is a command in the section above it.
-fn commands_in(text: &str) -> Vec<Command> {
-    let mut section = String::new();
-    let mut commands = Vec::new();
+// [check:tag ReadingOfAFile] The checker and the pre-flight each split a file
+// into what the router reads as one command.
+// When one learns a shape of line, consider whether the other needs it too.
+fn lines_in(text: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut open: Option<Line> = None;
     for (index, raw) in text.lines().enumerate() {
-        let body = raw.trim();
-        if body.is_empty() || body.starts_with('#') {
-            continue;
+        let piece = raw.trim();
+        let skipped = piece.is_empty() || piece.starts_with('#');
+        match open.as_mut() {
+            None if skipped => continue,
+            None => {
+                open = Some(Line {
+                    number: index + 1,
+                    body: piece.to_string(),
+                })
+            }
+            // RouterOS drops the indentation of a continued line, which is why
+            // an export spells a space that starts one as `\_`.
+            Some(line) if line.body.ends_with('\\') => {
+                line.body.pop();
+                line.body.push_str(piece);
+            }
+            Some(_) if skipped => continue,
+            Some(line) => {
+                line.body.push('\n');
+                line.body.push_str(piece);
+            }
         }
-        if let Some(path) = body.strip_prefix('/') {
-            section = path.trim().to_string();
-            continue;
+        if let Some(line) = open.take() {
+            if line.body.ends_with('\\') || braces_open_in(&line.body) > 0 {
+                open = Some(line);
+            } else {
+                lines.push(line);
+            }
         }
-        // A line starting with a colon is a scripting command, which belongs to no
-        // section.
-        let input = if section.is_empty() || body.starts_with(':') {
-            body.to_string()
-        } else {
-            format!("/{} {}", section, body)
-        };
-        commands.push(Command {
-            line: index + 1,
-            input,
-        });
     }
-    commands
+    // An unfinished last line is still asked about: the router says what is
+    // wrong with it.
+    lines.extend(open);
+    lines
+}
+
+/// Braces inside a string do not open a block.
+fn braces_open_in(body: &str) -> i64 {
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for c in body.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => in_string = !in_string,
+            '{' if !in_string => depth += 1,
+            '}' if !in_string => depth -= 1,
+            _ => (),
+        }
+    }
+    depth
+}
+
+/// The highlighter is asked about one line on its own, so a line in a menu
+/// carries the menu with it.
+/// A line naming its own menu, or a scripting command starting with a colon,
+/// is asked about as it is.
+fn input_for(section: &str, body: &str) -> String {
+    if section.is_empty() || body.starts_with('/') || body.starts_with(':') {
+        body.to_string()
+    } else {
+        format!("/{} {}", section, body)
+    }
+}
+
+/// A line that is only a menu moves into it, like `cd` does: from the top when
+/// it starts with a slash, and from the current menu otherwise.
+fn section_after(section: &str, body: &str) -> String {
+    match body.strip_prefix('/') {
+        Some(path) => path.trim().to_string(),
+        None if section.is_empty() => body.trim().to_string(),
+        None => format!("{} {}", section, body.trim()),
+    }
 }
 
 /// One token per byte of the input, naming what the router took that byte to
@@ -182,6 +245,8 @@ fn ask(session: &ssh2::Session, command: &str) -> Result<String, String> {
 #[derive(Debug, PartialEq)]
 enum Verdict {
     Compiles,
+    /// Only the name of a menu, which the router moves into.
+    Menu,
     /// Where the first byte the router could not make sense of is.
     Error {
         byte: usize,
@@ -194,10 +259,14 @@ enum Verdict {
 fn verdict(tokens: &[String]) -> Verdict {
     if let Some(byte) = tokens.iter().position(|token| token == "error") {
         Verdict::Error { byte }
-    } else if !tokens.iter().any(|token| token == "cmd") {
-        Verdict::NoCommand
-    } else {
+    } else if tokens.iter().any(|token| token == "cmd") {
         Verdict::Compiles
+    } else if tokens.iter().any(|token| token == "dir")
+        && tokens.iter().all(|token| token == "dir" || token == "none")
+    {
+        Verdict::Menu
+    } else {
+        Verdict::NoCommand
     }
 }
 
@@ -242,36 +311,93 @@ mod tests {
         names.iter().map(|name| name.to_string()).collect()
     }
 
+    fn line(number: usize, body: &str) -> Line {
+        Line {
+            number,
+            body: body.to_string(),
+        }
+    }
+
     #[test]
-    fn commands_carry_their_section_and_line() {
-        let text = "# a comment\r\n/ip firewall nat\r\n\r\nadd chain=srcnat action=masquerade\r\n:delay 1s\r\n/tool netwatch\r\n  add host=192.168.88.9\r\n";
+    fn every_line_but_comments_and_blanks_is_asked_about() {
+        let text = "# a comment\r\n/ip firewall nat\r\n\r\nadd chain=srcnat action=masquerade\r\n:delay 1s\r\n/tool netwatch add host=192.168.88.9\r\n";
         assert_eq!(
-            commands_in(text),
+            lines_in(text),
             vec![
-                Command {
-                    line: 4,
-                    input: "/ip firewall nat add chain=srcnat action=masquerade".to_string()
-                },
-                Command {
-                    line: 5,
-                    input: ":delay 1s".to_string()
-                },
-                Command {
-                    line: 7,
-                    input: "/tool netwatch add host=192.168.88.9".to_string()
-                },
+                line(2, "/ip firewall nat"),
+                line(4, "add chain=srcnat action=masquerade"),
+                line(5, ":delay 1s"),
+                line(6, "/tool netwatch add host=192.168.88.9"),
             ]
         );
     }
 
     #[test]
-    fn a_command_before_any_section_is_asked_about_as_it_is() {
+    fn a_continued_line_is_one_line_without_its_indentation() {
+        let text = "add comment=adguard down-script=\"/ip dhcp-server network set [find where addre\\\n    ss=\\\"192.168.88.0/24\\\"] dns-server=8.8.8.8; [find\\\n    \\_where comment=x]\"\n";
         assert_eq!(
-            commands_in(":delay 1s\n"),
-            vec![Command {
-                line: 1,
-                input: ":delay 1s".to_string()
-            }]
+            lines_in(text),
+            vec![line(
+                1,
+                "add comment=adguard down-script=\"/ip dhcp-server network set [find where address=\\\"192.168.88.0/24\\\"] dns-server=8.8.8.8; [find\\_where comment=x]\""
+            )]
+        );
+    }
+
+    #[test]
+    fn a_block_is_one_line_with_its_own_lines_kept_apart() {
+        let text = ":if (true) do={\n  # inside\n  :put \"}\"\n\n  :put 1\n}\n:put 2\n";
+        assert_eq!(
+            lines_in(text),
+            vec![
+                line(1, ":if (true) do={\n:put \"}\"\n:put 1\n}"),
+                line(7, ":put 2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unfinished_last_line_is_still_asked_about() {
+        assert_eq!(
+            lines_in(":if (true) do={\n:put 1\n"),
+            vec![line(1, ":if (true) do={\n:put 1")]
+        );
+    }
+
+    #[test]
+    fn a_line_in_a_menu_carries_the_menu() {
+        assert_eq!(
+            input_for("ip firewall nat", "add chain=srcnat"),
+            "/ip firewall nat add chain=srcnat"
+        );
+    }
+
+    #[test]
+    fn a_line_naming_its_own_menu_is_asked_about_as_it_is() {
+        assert_eq!(
+            input_for("ip firewall nat", "/tool netwatch add type=dns"),
+            "/tool netwatch add type=dns"
+        );
+        assert_eq!(input_for("ip firewall nat", ":delay 1s"), ":delay 1s");
+        assert_eq!(input_for("", "add x=1"), "add x=1");
+    }
+
+    #[test]
+    fn a_menu_with_a_slash_is_from_the_top() {
+        assert_eq!(section_after("ip firewall nat", "/tool netwatch"), "tool netwatch");
+    }
+
+    #[test]
+    fn a_menu_without_a_slash_is_from_the_current_one() {
+        assert_eq!(section_after("ip firewall", "nat"), "ip firewall nat");
+        assert_eq!(section_after("", "ip"), "ip");
+    }
+
+    #[test]
+    fn only_the_name_of_a_menu_is_a_menu() {
+        assert_eq!(
+            verdict(&tokens(&["dir", "dir", "dir", "none", "dir", "dir"])),
+            Verdict::Menu
         );
     }
 

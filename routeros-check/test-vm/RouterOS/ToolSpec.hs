@@ -35,6 +35,47 @@ spec = withoutTimeout $
         shouldSucceed "the import"
           =<< tool (["import"] <> reach router <> [fromAbsFile configuration])
 
+      it "refuses, before importing, a command written on the line of its menu that the router cannot compile" $ \router -> do
+        withSystemTempDir "routeros-import" $ \record -> do
+          shouldSucceed "reading the router first"
+            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+          let configuration = record </> [relfile|one-line.rsc|]
+          writeFileAsUtf8 configuration $
+            T.unlines
+              [ "/ip firewall filter add action=accept chain=input comment=before",
+                "/ip firewall filter add action=accept chain=input no-such-parameter=yes"
+              ]
+          exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+          (code, output) <- tool (["import"] <> reach router <> [fromAbsFile configuration])
+          case code of
+            ExitSuccess ->
+              expectationFailure (unlines ["it imported a line the router cannot compile:", output])
+            ExitFailure _ ->
+              when (not ("no-such-parameter" `isInfixOf` output)) $
+                expectationFailure
+                  (unlines ["it stopped, but without naming what the router does not know:", output])
+          withSystemTempDir "routeros-after" $ \recordAfter -> do
+            shouldSucceed "reading the router afterwards"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
+            exportAfter <- readFileAsUtf8 (recordAfter </> [relfile|export.rsc|])
+            when (exportAfter /= exportBefore) $
+              expectationFailure (unlines ["it changed the router anyway:", T.unpack exportAfter])
+
+      -- The router is asked before anything is applied, so whatever the file
+      -- creates is not there yet when the lines using it are asked about.
+      it "imports a file that uses what it creates" $ \router -> do
+        withSystemTempDir "routeros-import" $ \dir -> do
+          let configuration = dir </> [relfile|creates.rsc|]
+          writeFileAsUtf8 configuration $
+            T.unlines
+              [ "/interface bridge",
+                "add name=created",
+                "/ip address",
+                "add address=10.9.9.1/24 interface=created"
+              ]
+          shouldSucceed "the import"
+            =<< tool (["import"] <> reach router <> [fromAbsFile configuration])
+
       it "resets into one half, waits, and imports the other onto what came up" $ \router -> do
         halves <- checkedHalvesOf [reldir|reachable|]
         shouldSucceed "the reset"

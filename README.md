@@ -114,7 +114,8 @@ highlighter, which runs nothing. RouterOS refuses a whole file over one word it
 does not know, and a refused second half is a router without its firewall or
 NAT. The checks cannot rule that out on their own: the export only has the
 words the router already uses, and the vm may run another version of RouterOS.
-The same question can be asked by hand:
+`reset-into` and `import` ask the same question first, and it can be asked by
+hand too:
 
 ``` console
 declarative-routeros preflight --username admin 192.168.88.1 rest.rsc
