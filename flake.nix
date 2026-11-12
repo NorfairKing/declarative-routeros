@@ -68,6 +68,8 @@
           assert nearest "7.16" == "7.21";
           assert nearest "7.21rc1" == "7.21";
           assert nearest "7.26beta2" == "7.25.1";
+          assert (pkgs.declarative-routeros.chrs.forChassis { version = "7.11beta4"; }).version == "7.21";
+          assert (pkgs.declarative-routeros.chrs.forChassis { version = "7.21.3"; }).version == "7.21.3";
           pkgs.runCommand "chr-for-chassis" { } "touch $out";
 
         hopinion = hopinionPkgs.hopinion.makeHopinionCheck {

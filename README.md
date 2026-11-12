@@ -118,7 +118,9 @@ nix run .#deploy-router.import-rest  # imports the second half, no reset
 
 The vm test boots the RouterOS in `chassis.json` when MikroTik builds an arm64
 image of it. Otherwise it boots the nearest one after it, which has every word
-the router has, and says that the two differ. MikroTik builds none before 7.15.
+the router has, and says that the two differ. MikroTik builds none before 7.15,
+and the vm uses none before 7.21, since older ones time out importing a real
+configuration under emulation.
 The images it knows of are in `nix/chr-images.json`, which this refreshes:
 
 ``` console

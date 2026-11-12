@@ -41,9 +41,17 @@ let
     in
     if notBefore != [ ] then lib.head notBefore else lib.last sorted;
 
+  # Older arm64 images time out partway through importing a real configuration
+  # under emulation ("action timed out"), then drop the console back to its
+  # login prompt: tried with 7.15, 7.17, 7.19 and 7.20, against 7.21 which
+  # imports the same file cleanly. MikroTik builds them, but this vm cannot use
+  # them.
+  oldestUsable = "7.21";
+  usable = lib.filter (version: compare version oldestUsable >= 0) (lib.attrNames images);
+
   imageNearest = version:
     let
-      chosen = nearestIn (lib.attrNames images) version;
+      chosen = nearestIn usable version;
     in
     imageOf chosen images.${chosen};
 in
@@ -51,7 +59,7 @@ in
   inherit nearestIn;
 
   # For whatever has no router to be near.
-  default = imageNearest (lib.last (lib.sort (a: b: compare a b < 0) (lib.attrNames images)));
+  default = imageNearest (lib.last (lib.sort (a: b: compare a b < 0) usable));
 
   # A vm running another version compiles some files differently, so the
   # nearest image to the router's own.
