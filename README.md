@@ -108,6 +108,16 @@ nix build .#deploy-router   # runs the checks
 nix run .#deploy-router     # deploys
 ```
 
+After a deployment records the router, it looks up every `add` and `set` of
+the configuration in the verbose export it just recorded, and fails, naming
+each line, if the router does not have one. A router can accept every line of a
+file and still end up otherwise, and this is where that shows. The same lookup
+can be run against any record:
+
+``` console
+declarative-routeros postflight --export router/export-verbose.rsc router/configuration.rsc
+```
+
 If a deployment stops half way, the two halves of it are commands of their own,
 told the same router:
 

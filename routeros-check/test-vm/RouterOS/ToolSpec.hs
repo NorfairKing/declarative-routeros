@@ -72,6 +72,39 @@ spec = withoutTimeout $
               when (not written) $
                 expectationFailure (unwords [fromRelFile name, "was not recorded"])
 
+      -- Any way of ending up without a command the file gave will do, and a file
+      -- that takes its own rule away again is one the router accepts every
+      -- line of.
+      it "says which commands the router does not have after applying" $ \router -> do
+        halves <- checkedHalvesOf [reldir|reachable|]
+        withSystemTempDir "routeros-applied" $ \record -> do
+          shouldSucceed "reading the router first"
+            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+          let rest = record </> [relfile|taken-away.rsc|]
+          writeFileAsUtf8 rest $
+            T.unlines
+              [ "/ip firewall filter",
+                "add action=accept chain=input comment=taken-away-again",
+                "remove [ find comment=taken-away-again ]"
+              ]
+          settings <-
+            settingsFor
+              router
+              record
+              (halves </> [relfile|prefix.rsc|])
+              rest
+              record
+          (code, output) <-
+            tool ["router", "--settings", fromAbsFile settings, "--yes"]
+          case code of
+            ExitSuccess ->
+              expectationFailure
+                (unlines ["it called a router without one of its commands applied:", output])
+            ExitFailure _ ->
+              when (not ("taken-away.rsc:2" `isInfixOf` output)) $
+                expectationFailure
+                  (unlines ["it failed, but without naming the command that is missing:", output])
+
       -- The router it is checked against has to be the router, or the staleness
       -- gate fires first and this passes for a reason it is not testing.
       it "refuses a half that is not there, rather than deploying the other one" $ \router -> do

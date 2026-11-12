@@ -3,7 +3,7 @@ use std::io::{stdin, stdout, Write};
 use std::path::PathBuf;
 use std::process::exit;
 
-use crate::commands::{download, import, reset_into, settle, wait};
+use crate::commands::{download, import, postflight, reset_into, settle, wait};
 use crate::report;
 use crate::session::{connect, contents_of, SessionSettings};
 
@@ -126,11 +126,24 @@ pub fn command(
     settle::settle_for(session_settings.clone())?;
 
     report::step(&format!("recording into {}", apply_settings.record_into.display()));
-    download::command_with(
-        session_settings,
-        download::download_into(&apply_settings.record_into),
-    )?;
+    let recorded = download::download_into(&apply_settings.record_into);
+    let export = recorded.verbose_output_file.clone();
+    download::command_with(session_settings, recorded)?;
     report::good("recorded");
+
+    // After recording, whatever this finds: the router has changed either way,
+    // and the record is what the next deployment's checks read.
+    report::step("looking up every command of the configuration in what was recorded");
+    if !postflight::postflight(
+        &[apply_settings.prefix.clone(), apply_settings.rest.clone()],
+        &export,
+    ) {
+        report::detail(&format!(
+            "{} has been changed, and is not what its configuration says.",
+            apply_settings.name
+        ));
+        exit(1);
+    }
     Ok(())
 }
 
