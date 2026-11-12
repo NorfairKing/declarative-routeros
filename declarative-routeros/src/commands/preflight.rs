@@ -98,17 +98,17 @@ pub fn preflight(
 /// trailing backslash continues it onto, and with the rest of a block whose
 /// braces it opens.
 #[derive(Debug, PartialEq)]
-struct Line {
+pub(crate) struct Line {
     /// Of its first physical line, from one, as an editor counts them.
-    number: usize,
+    pub(crate) number: usize,
     /// Continuations joined, the lines of a block kept apart by newlines.
-    body: String,
+    pub(crate) body: String,
 }
 
 // [check:tag ReadingOfAFile] Each reader of a configuration file splits it into
 // what the router reads as one command.
 // When one learns a shape of line, consider whether the others need it too.
-fn lines_in(text: &str) -> Vec<Line> {
+pub(crate) fn lines_in(text: &str) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut open: Option<Line> = None;
     for (index, raw) in text.lines().enumerate() {
