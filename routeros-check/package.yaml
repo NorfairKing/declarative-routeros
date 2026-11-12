@@ -48,6 +48,7 @@ tests:
     main: Spec.hs
     source-dirs: test
     dependencies:
+      - QuickCheck
       - aeson
       - base
       - containers

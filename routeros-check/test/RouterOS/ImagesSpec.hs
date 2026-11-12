@@ -3,7 +3,9 @@
 module RouterOS.ImagesSpec (spec) where
 
 import qualified Data.Map.Strict as Map
+import qualified Data.Text as T
 import RouterOS.Images
+import Test.QuickCheck (choose, forAll)
 import Test.Syd
 
 spec :: Spec
@@ -55,6 +57,15 @@ spec = do
         `shouldBe` Left "expected a sha256 of chr-7.21-arm64.img.zip, got \"<html>Not Found</html>\""
 
   describe "parseNewest" $ do
+    it "reads every release the way releaseText names it" $
+      forAll ((,) <$> choose (0, 100) <*> choose (0, 20)) $ \(minor, patch) -> do
+        let version =
+              Version
+                { versionMinor = minor,
+                  versionPatch = patch
+                }
+        parseNewest (T.unwords [releaseText version, "1793623193"]) `shouldBe` Right version
+
     it "reads a patch release" $
       parseNewest "7.25.1 1793623193\n" `shouldBe` Right (Version 25 1)
 
