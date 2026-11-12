@@ -1,9 +1,11 @@
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use clap::Args;
 use ssh2::Session;
 use tracing::debug;
 
+use crate::commands::wait;
 use crate::report;
 use crate::session::{combine_to_session_settings, connect, contents_of, upload, SessionFlags, SessionSettings};
 
@@ -36,8 +38,14 @@ pub fn command_with(
     session_settings: SessionSettings,
     reset_into_settings: ResetIntoSettings,
 ) -> Result<(), ssh2::Error> {
-    let session = connect(session_settings)?;
+    let session = connect(session_settings.clone())?;
+    let uptime_before = wait::uptime_over(&session).unwrap_or_else(|complaint| {
+        report::fatal("Could not read the router's uptime.", &complaint)
+    });
+    let asked_at = Instant::now();
     reset_into(reset_into_settings, session)?;
+    report::detail("waiting for the router to have reset");
+    wait::wait_for_reset(&session_settings, uptime_before, asked_at);
     Ok(())
 }
 
