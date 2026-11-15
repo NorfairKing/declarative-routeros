@@ -22,11 +22,28 @@ pub struct ResetIntoFlags {
 
 pub struct ResetIntoSettings {
     script_file: PathBuf,
+    then: Then,
+}
+
+/// What the router imports by itself once it has run the script it was reset
+/// into.
+#[derive(Clone)]
+pub enum Then {
+    Nothing,
+    Import(PathBuf),
 }
 
 pub fn reset_into_settings_for(script_file: &Path) -> ResetIntoSettings {
     ResetIntoSettings {
         script_file: script_file.to_path_buf(),
+        then: Then::Nothing,
+    }
+}
+
+pub fn reset_into_then_settings_for(script_file: &Path, then: Then) -> ResetIntoSettings {
+    ResetIntoSettings {
+        script_file: script_file.to_path_buf(),
+        then,
     }
 }
 
@@ -56,24 +73,54 @@ pub fn command_with(
 
 const REMOTE_FILENAME: &str = "declarative-routeros-script.rsc";
 
+const PREFIX_FILENAME: &str = "declarative-routeros-prefix.rsc";
+
+/// Removed by the router once it has imported it, which is how whatever is
+/// waiting for the router tells a router that has finished from one that is
+/// still importing.
+pub const THEN_FILENAME: &str = "declarative-routeros-then.rsc";
+
 const RESET_ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn reset_into(reset_into_settings: ResetIntoSettings, session: Session) -> Result<(), ssh2::Error> {
     let remote_filename = Path::new(REMOTE_FILENAME);
-    upload_script(reset_into_settings, &session, remote_filename)?;
+    match &reset_into_settings.then {
+        Then::Nothing => upload(
+            &session,
+            remote_filename,
+            &contents_of(&reset_into_settings.script_file),
+        )?,
+        // On the router rather than from here, because whatever deploys it can
+        // go away at any moment after the reset, and the router drops the
+        // connection that told it to reset whenever it likes.
+        // Files survive a reset, so both are there for the router to read
+        // when it comes back up.
+        // Two imports rather than one file, because /import compiles a whole
+        // file before running any of it: one word the router refuses in the
+        // second must not cost it the first.
+        // A script stops at the first command that fails, so a router that
+        // could not import the first never imports the second onto it.
+        Then::Import(then) => {
+            upload(
+                &session,
+                Path::new(PREFIX_FILENAME),
+                &contents_of(&reset_into_settings.script_file),
+            )?;
+            upload(&session, Path::new(THEN_FILENAME), &contents_of(then))?;
+            upload(&session, remote_filename, chained_script().as_bytes())?;
+        }
+    }
     reset_into_configuration(session, remote_filename)
 }
 
-fn upload_script(
-    reset_into_settings: ResetIntoSettings,
-    session: &Session,
-    remote_filename: &Path,
-) -> Result<(), ssh2::Error> {
-    upload(
-        session,
-        remote_filename,
-        &contents_of(&reset_into_settings.script_file),
-    )
+fn chained_script() -> String {
+    [
+        format!("/import file-name={}", PREFIX_FILENAME),
+        format!("/import file-name={}", THEN_FILENAME),
+        format!("/file remove [find name=\"{}\"]", THEN_FILENAME),
+    ]
+    .map(|line| format!("{}\n", line))
+    .concat()
 }
 
 fn reset_into_configuration(session: Session, remote_filename: &Path) -> Result<(), ssh2::Error> {
@@ -94,24 +141,43 @@ fn reset_into_configuration(session: Session, remote_filename: &Path) -> Result<
         .read_to_string(&mut answer)
         .map_err(|complaint| complaint.to_string())
         .and_then(|_| channel.wait_close().map_err(|complaint| complaint.to_string()));
-    if let Err(complaint) = closed {
-        report::fatal(
-            "Could not tell whether the router took the reset.",
-            &format!(
-                "{}\nIt may be resetting: look at it before deploying again.",
+    match closed {
+        // A router that is resetting drops this connection, and one that never
+        // got the command does not reboot: its uptime is what says which.
+        Err(complaint) => {
+            report::detail(&format!(
+                "the router dropped the connection that told it to reset: {}",
                 complaint
-            ),
+            ));
+            Ok(())
+        }
+        Ok(()) => {
+            let exit_status = channel.exit_status()?;
+            debug!("Exit code: {}", exit_status);
+            // A router that refused the reset keeps its configuration, and
+            // waiting for it to reboot would wait for nothing.
+            if exit_status != 0 {
+                report::fatal(
+                    "The router refused to reset.",
+                    &format!("Exit code {}: {}", exit_status, answer.trim()),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_router_removes_what_it_imports_second_only_after_importing_it() {
+        assert_eq!(
+            chained_script(),
+            "/import file-name=declarative-routeros-prefix.rsc\n\
+             /import file-name=declarative-routeros-then.rsc\n\
+             /file remove [find name=\"declarative-routeros-then.rsc\"]\n"
         );
     }
-    let exit_status = channel.exit_status()?;
-    debug!("Exit code: {}", exit_status);
-    // A router that refused the reset keeps its configuration, and waiting for
-    // it to reboot would wait for nothing.
-    if exit_status != 0 {
-        report::fatal(
-            "The router refused to reset.",
-            &format!("Exit code {}: {}", exit_status, answer.trim()),
-        );
-    }
-    Ok(())
 }

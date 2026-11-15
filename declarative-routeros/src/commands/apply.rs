@@ -1,9 +1,10 @@
 use std::fs;
 use std::io::{stdin, stdout, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
-use crate::commands::{download, import, preflight, reset_into, settle, wait};
+use crate::commands::reset_into::Then;
+use crate::commands::{download, preflight, reset_into, settle, wait};
 use crate::report;
 use crate::session::{connect, contents_of, SessionSettings};
 
@@ -25,11 +26,23 @@ pub struct ApplySettings {
     /// not something you can ask for by naming the program.
     pub invocation: String,
     pub asking: Asking,
+    pub staleness: Staleness,
 }
 
 pub enum Asking {
     Ask,
     AlreadyAnswered,
+}
+
+/// Whether to stop on a router that is not the one the checks read.
+/// What the checks take from the record is which words this router's RouterOS
+/// accepts, and the router answers that itself before anything is changed.
+/// What the gate adds is that nobody's change to the router is thrown away
+/// unread, which is what forcing it is for after a deployment that stopped:
+/// the router is then in a state nobody wants kept.
+pub enum Staleness {
+    Refuse,
+    Ignore,
 }
 
 /// A missing file is not an empty one: reading it as empty would deploy half a
@@ -42,8 +55,10 @@ enum Half {
 
 /// `/import` compiles a whole file before running any of it, so one RouterOS
 /// cannot compile leaves a reset router with nothing. Hence two halves: the
-/// reset is paired with the prefix, and the rest goes onto the router that came
-/// up, where being refused costs a message.
+/// reset is paired with the prefix, and the rest is imported after it, where
+/// being refused costs the firewall and NAT but not the way back in.
+/// The router imports both by itself, because once it has been told to reset
+/// nothing here can be relied on to still be there for the second.
 pub fn command(
     session_settings: SessionSettings,
     apply_settings: ApplySettings,
@@ -65,21 +80,46 @@ pub fn command(
     report::detail(&format!("prefix: {}", apply_settings.prefix.display()));
     report::detail(&format!("rest: {}", apply_settings.rest.display()));
 
-    report::step("checking the router is the one the checks read");
-    let live = {
-        let session = connect(session_settings.clone())?;
-        download::fetch_export(&session, "/export verbose")
-            .unwrap_or_else(|complaint| report::fatal("Could not read the router.", &complaint))
+    // Before the router is touched: a deployment that skipped it would reset
+    // the router into the other half and call it done.
+    let then = match half_at(&apply_settings.rest) {
+        Half::Missing => report::fatal(
+            &format!("There is no {}.", apply_settings.rest.display()),
+            &format!("Nothing was applied to {}.", apply_settings.name),
+        ),
+        Half::Empty => Then::Nothing,
+        Half::HasContent => Then::Import(apply_settings.rest.clone()),
     };
-    // A router changed since the checks read it is one they answer nothing for.
-    let checked = contents_of(&apply_settings.checked_against);
-    if live != checked {
-        report::problem(&format!("{} is not the router these checks read.", apply_settings.name));
-        report::detail(&format!("Download it again: {}", apply_settings.download_with));
-        report::detail("Then build this again.");
-        exit(1);
+
+    let forced = format!("{} --force", apply_settings.invocation);
+
+    match apply_settings.staleness {
+        Staleness::Ignore => report::step("not checking the router is the one the checks read"),
+        Staleness::Refuse => {
+            report::step("checking the router is the one the checks read");
+            let live = {
+                let session = connect(session_settings.clone())?;
+                download::fetch_export(&session, "/export verbose")
+                    .unwrap_or_else(|complaint| report::fatal("Could not read the router.", &complaint))
+            };
+            // A router changed since the checks read it is one they answer
+            // nothing for.
+            let checked = contents_of(&apply_settings.checked_against);
+            if live != checked {
+                report::problem(&format!("{} is not the router these checks read.", apply_settings.name));
+                report::detail(&format!(
+                    "If a deployment left it like this, deploy it again anyway: {}",
+                    forced
+                ));
+                report::detail(&format!(
+                    "If somebody changed it, download it, then build this again: {}",
+                    apply_settings.download_with
+                ));
+                exit(1);
+            }
+            report::good(&format!("matches {}", apply_settings.checked_against.display()));
+        }
     }
-    report::good(&format!("matches {}", apply_settings.checked_against.display()));
 
     // Before anything is changed, because a refused prefix is a reset router
     // with nothing on it, and a refused rest is one with no firewall or NAT.
@@ -106,10 +146,21 @@ pub fn command(
         }
     }
 
-    report::step("resetting into the prefix");
+    // Everything from here on can stop at any point, and the router finishes
+    // the deployment by itself whenever it does: what is left is waiting for
+    // it, and reading what it became.
+    let stopped = format!(
+        "Whatever it says, deploying it again resets it into the whole configuration: {}",
+        forced
+    );
+
+    report::step(match then {
+        Then::Nothing => "resetting into the prefix, with no rest to import after it",
+        Then::Import(_) => "resetting into the prefix, for the router to import the rest after it",
+    });
     reset_into::command_with(
         session_settings.clone(),
-        reset_into::reset_into_settings_for(&apply_settings.prefix),
+        reset_into::reset_into_then_settings_for(&apply_settings.prefix, then.clone()),
     )?;
 
     report::step(&format!(
@@ -118,40 +169,31 @@ pub fn command(
     ));
     wait::wait_for(session_settings.clone())?;
 
-    match half_at(&apply_settings.rest) {
-      Half::Missing => report::fatal(
-          &format!("There is no {}.", apply_settings.rest.display()),
-          "That is half of a configuration, and a deployment that skipped it would reset the router into the other half and call it done.",
-      ),
-      Half::Empty => {
-        report::step("no rest to import");
-      }
-      Half::HasContent => {
-        report::step("importing the rest");
-        if !import::import_onto(
-            session_settings.clone(),
-            import::import_settings_for(&apply_settings.rest),
-        )? {
-            report::detail(&format!("{} has the prefix and not the rest.", apply_settings.name));
-            report::detail(&format!("Finish it with: {} import-rest", apply_settings.invocation));
+    if let Then::Import(_) = then {
+        report::step("waiting for the router to have imported the rest");
+        if let Err(complaint) = wait::wait_for_file_gone(&session_settings, reset_into::THEN_FILENAME) {
+            report::problem(&format!("{} has not finished importing.", apply_settings.name));
+            report::detail(&complaint);
+            report::detail("Its log says which line stopped it: /log print where topics~\"script\"");
+            report::detail(&stopped);
             exit(1);
         }
-      }
     }
 
     // Reading it back sooner records a router half way through coming up.
     report::step("reading /export until it has no error comments");
     settle::settle_for(session_settings.clone())?;
 
-    report::step(&format!("recording into {}", apply_settings.record_into.display()));
-    let recorded = download::download_into(&apply_settings.record_into);
-    let export = recorded.verbose_output_file.clone();
-    download::command_with(session_settings, recorded)?;
-    report::good("recorded");
+    // Not into the record until the post-flight passes: the next build's
+    // checks read the record, and they refuse a configuration over a router
+    // that does not have it, which is the one the next deployment needs.
+    let attempt = attempt_directory(&apply_settings.name);
+    report::step(&format!("reading the router into {}", attempt.display()));
+    let downloaded = download::download_into(&attempt);
+    let export = downloaded.verbose_output_file.clone();
+    download::command_with(session_settings, downloaded)?;
 
-    // Record first: the router has changed whatever this finds, and the next
-    // deployment's checks read the record.
-    report::step("looking up every command of the configuration in what was recorded");
+    report::step("looking up every command of the configuration in what was read");
     let looked_up = match Command::new(&apply_settings.postflight_with).arg(&export).status() {
         Ok(status) => status.success(),
         Err(complaint) => report::fatal(
@@ -160,16 +202,46 @@ pub fn command(
         ),
     };
     if !looked_up {
-        report::detail(&format!(
+        report::problem(&format!(
             "{} has been changed, and is not what its configuration says.",
             apply_settings.name
         ));
+        report::detail(&format!(
+            "{} is left as it was. What the router is now is in {}.",
+            apply_settings.record_into.display(),
+            attempt.display()
+        ));
+        report::detail(&stopped);
         exit(1);
     }
+
+    report::step(&format!("recording into {}", apply_settings.record_into.display()));
+    download::copy_record(&attempt, &apply_settings.record_into);
+    if let Err(complaint) = fs::remove_dir_all(&attempt) {
+        report::warn(&format!("Could not remove {}: {}", attempt.display(), complaint));
+    }
+    report::good("recorded");
     Ok(())
 }
 
-fn half_at(path: &PathBuf) -> Half {
+/// Outside the record, so that a deployment that stops leaves nothing in it,
+/// and one per run, so two never read into the same one.
+fn attempt_directory(name: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "declarative-routeros-{}-{}",
+        name,
+        std::process::id()
+    ));
+    if let Err(complaint) = fs::create_dir_all(&directory) {
+        report::fatal(
+            &format!("Could not make {}.", directory.display()),
+            &complaint.to_string(),
+        )
+    }
+    directory
+}
+
+fn half_at(path: &Path) -> Half {
     match fs::metadata(path) {
         Err(_) => Half::Missing,
         Ok(file) if file.len() == 0 => Half::Empty,

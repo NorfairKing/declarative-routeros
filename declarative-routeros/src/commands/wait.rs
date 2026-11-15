@@ -96,6 +96,50 @@ pub fn wait_for_reset(
 
 const RESET_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
+/// A router imports what it was told to after a reset by itself, and answers
+/// well before it is done, so whatever reads it afterwards would read it half
+/// way through.
+/// It removes the file once it has imported it, and keeps it when an import
+/// stopped it, so there is a deadline, far longer than an import takes.
+pub fn wait_for_file_gone(session_settings: &SessionSettings, file_name: &str) -> Result<(), String> {
+    let asked_at = Instant::now();
+    let question = format!(":put [:len [/file find name=\"{}\"]]", file_name);
+    let mut attempts = 1;
+    loop {
+        let gone = try_probe(session_settings)
+            .and_then(|session| try_capture_command_remotely(&session, &question))
+            .and_then(|answer| match answer.trim() {
+                "0" => Ok(()),
+                "1" => Err(format!("{} is still there", file_name)),
+                other => Err(format!("the router said {:?} about {}", other, file_name)),
+            });
+        match gone {
+            Ok(()) => {
+                report::good(&format!(
+                    "done, after {} attempt{}",
+                    attempts,
+                    report::plural(attempts)
+                ));
+                return Ok(());
+            }
+            Err(complaint) if asked_at.elapsed() > IMPORT_DEADLINE => {
+                return Err(format!(
+                    "{} minutes after it came up: {}",
+                    IMPORT_DEADLINE.as_secs() / 60,
+                    complaint
+                ))
+            }
+            Err(complaint) => {
+                report::detail(&format!("attempt {}: {}", attempts, complaint));
+                attempts += 1;
+                sleep(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+const IMPORT_DEADLINE: Duration = Duration::from_secs(15 * 60);
+
 /// Whether a router that was up for `uptime_before` when it was told to reset
 /// has rebooted, given `since`, the time from then until the uptime it now
 /// reports was asked for, which the router reads after that.

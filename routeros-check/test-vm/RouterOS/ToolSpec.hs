@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 
@@ -7,6 +8,7 @@
 -- connection well before it will authenticate one.
 module RouterOS.ToolSpec (spec) where
 
+import Control.Concurrent (threadDelay)
 import Control.Exception.Safe (bracket, catchAny, displayException, finally, throwIO, tryAny)
 import Control.Monad (when)
 import Data.Aeson (encodeFile, object, (.=))
@@ -124,6 +126,88 @@ spec = withoutTimeout $
               when (not written) $
                 expectationFailure (unwords [fromRelFile name, "was not recorded"])
 
+      -- A router drops the connection that told it to reset, sometimes before
+      -- that connection has said anything, and whatever deployed it can go
+      -- away at any point after.
+      -- Neither may leave the router with the half that gets you back in and
+      -- without the other.
+      it "finishes a deployment on the router itself when whatever deployed it goes away right after the reset" $ \router -> do
+        halves <- checkedHalvesOf [reldir|reachable|]
+        withSystemTempDir "routeros-applied" $ \record -> do
+          shouldSucceed "reading the router first"
+            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+          let prefix = halves </> [relfile|prefix.rsc|]
+          let rest = halves </> [relfile|rest.rsc|]
+          settings <- settingsFor router record prefix rest record
+          environment <- getEnvironment
+          let deployment =
+                (proc "declarative-routeros" ["router", "--settings", fromAbsFile settings, "--yes"])
+                  { std_out = CreatePipe,
+                    env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
+                  }
+          bracket (createProcess deployment) cleanupProcess $ \case
+            (_, Just fromDeployment, _, deploying) -> do
+              let untilTheReset = do
+                    line <- TIO.hGetLine fromDeployment
+                    TIO.putStrLn line
+                    when (not ("waiting for the router to have reset" `T.isInfixOf` line)) untilTheReset
+              reset <- timeout (20 * 60 * 1000 * 1000) untilTheReset
+              when (reset /= Just ()) $
+                expectationFailure "the deployment never said it had told the router to reset"
+              terminateProcess deploying
+              _ <- waitForProcess deploying
+              pure ()
+            _ -> expectationFailure "the deployment started without the pipe it was asked for"
+          shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+          asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
+          -- The router may still be importing when it first answers.
+          let lookUp :: Int -> IO [Entry]
+              lookUp triesLeft = withSystemTempDir "routeros-after" $ \recordAfter -> do
+                shouldSucceed "reading the router afterwards"
+                  =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
+                let exportVerbose = recordAfter </> [relfile|export-verbose.rsc|]
+                has <- entriesIn (Abs exportVerbose) <$> readFileAsUtf8 exportVerbose
+                case missing asked has of
+                  [] -> pure []
+                  stillMissing
+                    | triesLeft <= 1 -> pure stillMissing
+                    | otherwise -> do
+                        threadDelay (10 * 1000 * 1000)
+                        lookUp (triesLeft - 1)
+          lookUp 60 `shouldReturn` []
+
+      it "redeploys, when forced, a router a deployment left half way" $ \router -> do
+        halves <- checkedHalvesOf [reldir|reachable|]
+        withSystemTempDir "routeros-applied" $ \record -> do
+          shouldSucceed "reading the router first"
+            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+          let prefix = halves </> [relfile|prefix.rsc|]
+          settings <-
+            settingsFor
+              router
+              record
+              prefix
+              (halves </> [relfile|rest.rsc|])
+              record
+          shouldSucceed "leaving the router half way"
+            =<< tool (["reset-into"] <> reach router <> [fromAbsFile prefix])
+          shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+          (code, output) <-
+            tool ["router", "--settings", fromAbsFile settings, "--yes"]
+          case code of
+            ExitSuccess ->
+              expectationFailure (unlines ["it deployed against a router it had not read:", output])
+            ExitFailure _ ->
+              when (not ("--force" `isInfixOf` output)) $
+                expectationFailure
+                  (unlines ["it stopped without saying how to redeploy anyway:", output])
+          shouldSucceed "redeploying, forced"
+            =<< tool ["router", "--settings", fromAbsFile settings, "--yes", "--force"]
+          exportVerbose <- readFileAsUtf8 (record </> [relfile|export-verbose.rsc|])
+          lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
+          when (lookedUpIn /= exportVerbose) $
+            expectationFailure "the forced deployment did not record what it looked up"
+
       -- Any way of ending up without a command the file gave will do, and a file
       -- that takes its own rule away again is one the router accepts every
       -- line of.
@@ -146,6 +230,7 @@ spec = withoutTimeout $
               (halves </> [relfile|prefix.rsc|])
               rest
               record
+          recordBefore <- mapM (readFileAsUtf8 . (record </>)) [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
           let lookedUpIn = record </> [relfile|looked-up-in.rsc|]
           writeFileAsUtf8 (record </> [relfile|postflight|]) $
             T.unlines
@@ -159,7 +244,16 @@ spec = withoutTimeout $
             ExitSuccess ->
               expectationFailure
                 (unlines ["it called a router done though its post-flight failed:", output])
-            ExitFailure _ -> pure ()
+            ExitFailure _ ->
+              when (not ("--force" `isInfixOf` output)) $
+                expectationFailure
+                  (unlines ["it stopped without saying how to redeploy:", output])
+          -- The checks read the record, and a record of a router that is not
+          -- what its configuration says is one they refuse that configuration
+          -- over, which is the one the next deployment needs.
+          recordAfter <- mapM (readFileAsUtf8 . (record </>)) [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
+          when (recordAfter /= recordBefore) $
+            expectationFailure "it recorded a router its post-flight failed"
           let prefix = halves </> [relfile|prefix.rsc|]
           asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
           has <- entriesIn (Abs lookedUpIn) <$> readFileAsUtf8 lookedUpIn

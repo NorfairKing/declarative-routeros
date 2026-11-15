@@ -1,7 +1,7 @@
 use std::io::prelude::*;
 use std::path::Path;
 use std::process::exit;
-use std::{fs::File, path::PathBuf};
+use std::{fs, fs::File, path::PathBuf};
 
 use clap::Args;
 use serde_json::json;
@@ -25,6 +25,12 @@ pub struct DownloadSettings {
     chassis_file: PathBuf,
 }
 
+/// Every file a download writes, whichever directory it writes them into.
+const RECORD_FILES: [&str; 3] = [EXPORT_FILE, VERBOSE_EXPORT_FILE, CHASSIS_FILE];
+const EXPORT_FILE: &str = "export.rsc";
+const VERBOSE_EXPORT_FILE: &str = "export-verbose.rsc";
+const CHASSIS_FILE: &str = "chassis.json";
+
 /// Fatal, and before anyone is asked for a password: the directory is where
 /// the record is kept, so a deployment pointed at one that is not here is one
 /// being run from somewhere else.
@@ -38,9 +44,22 @@ pub fn download_into(directory: &Path) -> DownloadSettings {
         exit(1);
     }
     DownloadSettings {
-        output_file: directory.join("export.rsc"),
-        verbose_output_file: directory.join("export-verbose.rsc"),
-        chassis_file: directory.join("chassis.json"),
+        output_file: directory.join(EXPORT_FILE),
+        verbose_output_file: directory.join(VERBOSE_EXPORT_FILE),
+        chassis_file: directory.join(CHASSIS_FILE),
+    }
+}
+
+/// From a download into somewhere else into the record, so the record only
+/// ever holds a whole download.
+pub fn copy_record(from: &Path, into: &Path) {
+    for name in RECORD_FILES {
+        if let Err(complaint) = fs::copy(from.join(name), into.join(name)) {
+            report::fatal(
+                &format!("Could not write {}.", into.join(name).display()),
+                &complaint.to_string(),
+            )
+        }
     }
 }
 

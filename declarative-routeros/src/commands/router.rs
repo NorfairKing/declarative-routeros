@@ -18,6 +18,10 @@ pub struct RouterFlags {
     /// Do not ask before applying
     #[arg(long)]
     yes: bool,
+    /// Apply it to a router that is not the one the checks read, as one a
+    /// deployment stopped half way through is not
+    #[arg(long)]
+    force: bool,
 }
 
 /// Applying is the default; the other two are what a stopped deployment needs.
@@ -88,6 +92,11 @@ pub fn command(flags: RouterFlags) -> Result<(), ssh2::Error> {
                     apply::Asking::AlreadyAnswered
                 } else {
                     apply::Asking::Ask
+                },
+                staleness: if flags.force {
+                    apply::Staleness::Ignore
+                } else {
+                    apply::Staleness::Refuse
                 },
             },
         ),

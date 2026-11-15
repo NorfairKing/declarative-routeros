@@ -11,6 +11,8 @@
 # ../declarative-routeros/src/commands.
 #
 #   nix run .#deploy-<name>              applies the configuration
+#   nix run .#deploy-<name> -- --force   applies it to a router a deployment
+#                                       left half way
 #   nix run .#deploy-<name>.download     reads the router into the record
 #   nix run .#deploy-<name>.preflight    asks the router whether it can compile
 #                                       both halves, changing nothing
