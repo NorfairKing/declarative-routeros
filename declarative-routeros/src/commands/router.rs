@@ -80,7 +80,9 @@ pub fn command(flags: RouterFlags) -> Result<(), ssh2::Error> {
         report::this_command(),
         flags.settings.display()
     );
-    let deadman = Deadman::from_seconds(router.confirm_within);
+    let deadman = Deadman::from_seconds(router.confirm_within).unwrap_or_else(|complaint| {
+        report::fatal(&format!("Could not read {}.", flags.settings.display()), &complaint)
+    });
     match flags.action.unwrap_or(Action::Apply) {
         Action::Apply => apply::command(
             session,

@@ -16,10 +16,19 @@ pub enum Deadman {
 }
 
 impl Deadman {
-    pub fn from_seconds(seconds: Option<u64>) -> Deadman {
+    /// A window no longer than the margin is one nothing can confirm in, and
+    /// every deployment would roll back.
+    pub fn from_seconds(seconds: Option<u64>) -> Result<Deadman, String> {
         match seconds {
-            None => Deadman::Off,
-            Some(seconds) => Deadman::Within(Duration::from_secs(seconds)),
+            None => Ok(Deadman::Off),
+            Some(seconds) if Duration::from_secs(seconds) > MARGIN => {
+                Ok(Deadman::Within(Duration::from_secs(seconds)))
+            }
+            Some(seconds) => Err(format!(
+                "{} seconds to confirm a router in is too short: confirming it stops {} seconds before its deadline",
+                seconds,
+                MARGIN.as_secs()
+            )),
         }
     }
 }
@@ -237,6 +246,21 @@ fn time_left(window: Duration, armed_at: Duration, now: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_a_window_nothing_could_confirm_in() {
+        assert!(Deadman::from_seconds(Some(MARGIN.as_secs())).is_err());
+        assert!(Deadman::from_seconds(Some(0)).is_err());
+    }
+
+    #[test]
+    fn takes_a_window_longer_than_the_margin() {
+        assert!(matches!(
+            Deadman::from_seconds(Some(MARGIN.as_secs() + 1)),
+            Ok(Deadman::Within(window)) if window == MARGIN + Duration::from_secs(1)
+        ));
+        assert!(matches!(Deadman::from_seconds(None), Ok(Deadman::Off)));
+    }
 
     #[test]
     fn nothing_is_armed_when_it_is_off() {
