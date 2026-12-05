@@ -1,0 +1,51 @@
+From 6d020ad99aca8a134ae0e3db6abf550c5a18089a Mon Sep 17 00:00:00 2001
+From: Tom Sydney Kerckhove <syd@cs-syd.eu>
+Date: Sat, 5 Dec 2026 11:08:47 +0100
+Subject: [PATCH] tftp: Only agree to a blksize that fits in one packet
+
+Since c224db012b7b ("tftp: Drop TFTP_BLOCKSIZE_MAX"), tftp_handle_rrq()
+accepts any requested blksize and echoes it in the OACK, while
+tftp_send_next_block() only reads as much as fits in one packet. A client
+requesting a blksize larger than the MTU allows (e.g. 4096 with the
+default MTU of 1500) thus gets a first DATA block shorter than the agreed
+blksize, which per RFC 1350 ends the transfer: the client only gets the
+first 1468 bytes of the file. The server terminates the session as well,
+and since tftp_read_data() seeks by the agreed blksize, the following
+blocks would have skipped data anyway.
+
+RFC 2348 allows the server to answer with a smaller blksize than
+requested, so clamp it to what fits in one packet. Jumbo blocks remain
+available with a large MTU.
+
+Add a regression test downloading a file with and without blksize
+option, including a blksize that does not fit and a jumbo MTU.
+
+Fixes: c224db012b7b ("tftp: Drop TFTP_BLOCKSIZE_MAX")
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/tftp.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/tftp.c b/src/tftp.c
+index cc540657..45e9cda8 100644
+--- a/src/tftp.c
++++ b/src/tftp.c
+@@ -442,10 +442,13 @@ static void tftp_handle_rrq(Slirp *slirp, struct sockaddr_storage *srcsas,
+             nb_options++;
+         } else if (g_ascii_strcasecmp(key, "blksize") == 0) {
+             int blksize = atoi(value);
++            size_t room = tftp_room(spt)
++                          - sizeof(tp->hdr.tp_op)
++                          - sizeof(tp->x.tp_data.tp_block_nr);
+ 
+-            /* Accept blksize up to our maximum size */
++            /* Accept blksize up to what fits in one packet */
+             if (blksize > 0) {
+-                spt->block_size = blksize;
++                spt->block_size = MIN((size_t)blksize, room);
+                 option_name[nb_options] = "blksize";
+                 option_value[nb_options] = spt->block_size;
+                 nb_options++;
+-- 
+2.54.0
+

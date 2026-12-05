@@ -17,7 +17,25 @@ final: prev: {
       tool = final.callPackage ../declarative-routeros { };
       chrs = final.callPackage ./chr.nix { };
       routeros-check = final.callPackage ../routeros-check { };
-      vmtestFor = final.callPackage ./vmtest-for.nix { inherit chrs; };
+      # The vm tests hand the router its configuration over this libslirp's
+      # tftp server.
+      # Patched here rather than in the whole package set, so only the qemu
+      # that boots routers is rebuilt.
+      # Since libslirp 4.9.6 its tftp server agrees to block sizes larger than
+      # a packet and then cuts the transfer short, so the router imports half
+      # its configuration.
+      # The bug came with libslirp commit c224db01 ("tftp: Drop
+      # TFTP_BLOCKSIZE_MAX"); remove the patch once libslirp fixes it.
+      libslirp = prev.libslirp.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./libslirp-tftp-blksize.patch ];
+      });
+      qemu = final.qemu.override {
+        inherit libslirp;
+        # Only the routers' architecture, to keep the rebuild short, plus the
+        # host's, which nixpkgs links qemu-kvm to.
+        hostCpuTargets = [ "aarch64-softmmu" "x86_64-softmmu" ];
+      };
+      vmtestFor = final.callPackage ./vmtest-for.nix { inherit chrs qemu; };
       vmtestCheckFor = final.callPackage ./vmtest-check-for.nix {
         routeros-vmtest-for = vmtestFor;
       };
