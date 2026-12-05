@@ -68,40 +68,40 @@ parseScript file =
                         commandUntried = untried
                       }
            in case lineKind body of
-                BlankLine -> go section Nothing rest
-                CommentLine -> go section (untriedIn body <|> untried) rest
-                StartsWithSlash (OnlyMenu menu) -> go menu untried rest
-                StartsWithSlash (CommandInMenu menu verbAt) ->
+                LineKindBlank -> go section Nothing rest
+                LineKindComment -> go section (untriedIn body <|> untried) rest
+                LineKindStartsWithSlash (SlashLineOnlyMenu menu) -> go menu untried rest
+                LineKindStartsWithSlash (SlashLineCommandInMenu menu verbAt) ->
                   commandAt menu verbAt : go section Nothing rest
-                StartsWithSlash (CommandAtRoot verbAt) ->
+                LineKindStartsWithSlash (SlashLineCommandAtRoot verbAt) ->
                   commandAt "" verbAt : go section Nothing rest
-                CommandLine -> commandAt section 0 : go section Nothing rest
+                LineKindCommand -> commandAt section 0 : go section Nothing rest
    in go "" Nothing . zip [1 ..] . T.lines
 
 data LineKind
-  = BlankLine
-  | CommentLine
-  | StartsWithSlash !SlashLine
-  | CommandLine
+  = LineKindBlank
+  | LineKindComment
+  | LineKindStartsWithSlash !SlashLine
+  | LineKindCommand
 
 lineKind :: Text -> LineKind
 lineKind body
-  | T.null body = BlankLine
-  | "#" `T.isPrefixOf` body = CommentLine
-  | "/" `T.isPrefixOf` body = StartsWithSlash (slashLine body)
-  | otherwise = CommandLine
+  | T.null body = LineKindBlank
+  | "#" `T.isPrefixOf` body = LineKindComment
+  | "/" `T.isPrefixOf` body = LineKindStartsWithSlash (slashLine body)
+  | otherwise = LineKindCommand
 
 -- | What a line starting with a slash does to the menu the lines after it are
 -- in, which is what the router's own highlighter makes of it.
 data SlashLine
   = -- | Nothing but a menu, which the lines after it are in.
-    OnlyMenu !Text
+    SlashLineOnlyMenu !Text
   | -- | A command in the menu it names, with where in the line its verb starts.
     -- The lines after it stay in the menu that was open before it.
-    CommandInMenu !Text !Int
+    SlashLineCommandInMenu !Text !Int
   | -- | A command of the root menu, with where in the line its verb starts.
     -- The lines after it stay in the menu that was open before it.
-    CommandAtRoot !Int
+    SlashLineCommandAtRoot !Int
   deriving (Show, Eq)
 
 -- | The verb is the first word after the slash that is a command word, and
@@ -111,9 +111,9 @@ slashLine :: Text -> SlashLine
 slashLine body =
   let afterSlash = map (\(at, word) -> (at + 1, word)) (wordsWithOffsets (T.drop 1 body))
    in case break ((`elem` commandWords) . snd) afterSlash of
-        (menu, []) -> OnlyMenu (T.unwords (map snd menu))
-        ([], (verbAt, _) : _) -> CommandAtRoot verbAt
-        (menu@(_ : _), (verbAt, _) : _) -> CommandInMenu (T.unwords (map snd menu)) verbAt
+        (menu, []) -> SlashLineOnlyMenu (T.unwords (map snd menu))
+        ([], (verbAt, _) : _) -> SlashLineCommandAtRoot verbAt
+        (menu@(_ : _), (verbAt, _) : _) -> SlashLineCommandInMenu (T.unwords (map snd menu)) verbAt
 
 -- | Words that make a line starting with a slash a command rather than a menu.
 -- Mostly what nearly every menu can do to its items, plus what a file writes

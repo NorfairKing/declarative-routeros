@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Which arm64 CHR images MikroTik builds, for the vm test to pick the one
@@ -13,8 +14,12 @@ module RouterOS.Images
     imageOf,
     checksumUrlOf,
     nextToProbe,
+    ChecksumError (..),
     parseChecksum,
+    renderChecksumError,
+    NewestError (..),
     parseNewest,
+    renderNewestError,
     renderImages,
   )
 where
@@ -44,7 +49,7 @@ updateChrImages = do
   newestAnswer <- fetch manager newestStableUrl
   newest <- case newestAnswer of
     Just answer -> case parseNewest answer of
-      Left complaint -> die complaint
+      Left err -> die (renderNewestError err)
       Right version -> pure version
     Nothing -> die (unwords [newestStableUrl, "is not there"])
   images <- concat <$> mapM (probeMinor manager []) [1 .. versionMinor newest]
@@ -63,12 +68,12 @@ probeMinor manager probed minor =
     Just version -> do
       answer <- fetch manager (T.unpack (checksumUrlOf version))
       case answer of
-        Nothing -> probeMinor manager (probed ++ [Missing]) minor
+        Nothing -> probeMinor manager (probed ++ [ProbeMissing]) minor
         Just checksum -> case parseChecksum version checksum of
-          Left complaint -> die complaint
+          Left err -> die (renderChecksumError err)
           Right sha256 -> do
             let image = imageOf version sha256
-            ((version, image) :) <$> probeMinor manager (probed ++ [Found]) minor
+            ((version, image) :) <$> probeMinor manager (probed ++ [ProbeFound]) minor
 
 -- | 'Nothing' for a 404, since that is how MikroTik says there is no such file.
 -- Anything else that is not a 200 might be a file that is there, so it is fatal.
@@ -89,7 +94,7 @@ data Version = Version
   }
   deriving (Show, Eq, Ord)
 
-newtype Sha256 = Sha256 {sha256Text :: Text}
+newtype Sha256 = Sha256 {unSha256 :: Text}
   deriving (Show, Eq)
 
 data Image = Image
@@ -98,7 +103,7 @@ data Image = Image
   }
   deriving (Show, Eq)
 
-data Probe = Found | Missing
+data Probe = ProbeFound | ProbeMissing
   deriving (Show, Eq)
 
 releaseText :: Version -> Text
@@ -137,7 +142,7 @@ checksumUrlOf version = T.concat [imageUrlOf version, ".sha256"]
 -- Two, so that one release without an image does not end the list early.
 nextToProbe :: Int -> [Probe] -> Maybe Version
 nextToProbe minor probed =
-  if take 2 (reverse probed) == [Missing, Missing]
+  if take 2 (reverse probed) == [ProbeMissing, ProbeMissing]
     then Nothing
     else
       Just
@@ -148,7 +153,12 @@ nextToProbe minor probed =
 
 -- | MikroTik's checksum files read @<sha256>  <file name>@.
 -- The name is checked so a checksum is never recorded for some other file.
-parseChecksum :: Version -> Text -> Either String Sha256
+data ChecksumError
+  = -- | With the answer, stripped.
+    ChecksumErrorUnexpected !Version !Text
+  deriving (Show, Eq)
+
+parseChecksum :: Version -> Text -> Either ChecksumError Sha256
 parseChecksum version answer =
   case T.words answer of
     [sha256, name]
@@ -156,18 +166,25 @@ parseChecksum version answer =
         T.length sha256 == 64,
         T.all isHexDigit sha256 ->
           Right (Sha256 (T.toLower sha256))
-    _ ->
-      Left
-        ( unwords
-            [ "expected a sha256 of",
-              concat [T.unpack (imageFileOf version), ","],
-              "got",
-              show (T.strip answer)
-            ]
-        )
+    _ -> Left (ChecksumErrorUnexpected version (T.strip answer))
+
+renderChecksumError :: ChecksumError -> String
+renderChecksumError = \case
+  ChecksumErrorUnexpected version answer ->
+    unwords
+      [ "expected a sha256 of",
+        concat [T.unpack (imageFileOf version), ","],
+        "got",
+        show answer
+      ]
 
 -- | MikroTik's answer reads @<version> <release time>@.
-parseNewest :: Text -> Either String Version
+newtype NewestError
+  = -- | With the answer, stripped.
+    NewestErrorNotRouterOS7 Text
+  deriving (Show, Eq)
+
+parseNewest :: Text -> Either NewestError Version
 parseNewest answer =
   let number :: Text -> Maybe Int
       number digits = if T.all isDigit digits then readMaybe (T.unpack digits) else Nothing
@@ -175,7 +192,11 @@ parseNewest answer =
         [["7", minor]] -> Version <$> number minor <*> pure 0
         [["7", minor, patch]] -> Version <$> number minor <*> number patch
         _ -> Nothing
-   in maybe (Left (unwords ["expected a RouterOS 7 release, got", show (T.strip answer)])) Right parsed
+   in maybe (Left (NewestErrorNotRouterOS7 (T.strip answer))) Right parsed
+
+renderNewestError :: NewestError -> String
+renderNewestError = \case
+  NewestErrorNotRouterOS7 answer -> unwords ["expected a RouterOS 7 release, got", show answer]
 
 -- | Keys in order and two spaces of indentation, so a refresh only shows what
 -- MikroTik changed.
@@ -195,5 +216,5 @@ imageValue :: Image -> Value
 imageValue image =
   object
     [ "url" .= imageUrl image,
-      "sha256" .= sha256Text (imageSha256 image)
+      "sha256" .= unSha256 (imageSha256 image)
     ]

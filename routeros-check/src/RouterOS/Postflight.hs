@@ -61,12 +61,12 @@ routerosPostflight = do
   instructions <- getInstructions
   outcome <- postflight (instructionsConfiguration instructions) (instructionsExport instructions)
   case outcome of
-    AsConfigured -> pure ()
-    NotAsConfigured -> exitFailure
+    OutcomeAsConfigured -> pure ()
+    OutcomeNotAsConfigured -> exitFailure
 
 data Outcome
-  = AsConfigured
-  | NotAsConfigured
+  = OutcomeAsConfigured
+  | OutcomeNotAsConfigured
   deriving (Show, Eq)
 
 postflight :: [Path Abs File] -> Path Abs File -> IO Outcome
@@ -109,8 +109,8 @@ reportOutcome :: Report -> Outcome
 reportOutcome = \case
   Report _ lacking misplaced extra remaining _ ->
     if null lacking && null misplaced && null extra && null remaining
-      then AsConfigured
-      else NotAsConfigured
+      then OutcomeAsConfigured
+      else OutcomeNotAsConfigured
 
 renderReport :: Report -> [[Chunk]]
 renderReport report =
@@ -147,8 +147,8 @@ renderReport report =
               [chunk "not looked up:"]
                 : [detail (T.pack (unwords [show count, T.unpack what])) | (what, count) <- Map.toList (reportNotLookedUp report)],
           case reportOutcome report of
-            AsConfigured -> [[fore green (chunk "the router has every command the configuration gave, in its order, and nothing more in its firewall")]]
-            NotAsConfigured -> []
+            OutcomeAsConfigured -> [[fore green (chunk "the router has every command the configuration gave, in its order, and nothing more in its firewall")]]
+            OutcomeNotAsConfigured -> []
         ]
 
 whereIs :: Entry -> String
@@ -184,7 +184,13 @@ linesIn =
               joined = case open of
                 Nothing
                   | skipped -> Nothing
-                  | otherwise -> Just (Line {lineNumber = number, lineBody = piece})
+                  | otherwise ->
+                      Just
+                        ( Line
+                            { lineNumber = number,
+                              lineBody = piece
+                            }
+                        )
                 Just line -> case T.stripSuffix "\\" (lineBody line) of
                   -- RouterOS drops the indentation of a continued line, which
                   -- is why an export spells a space that starts one as @\\_@.
@@ -248,13 +254,13 @@ entriesIn file =
           let body = lineBody line
               entryOf :: Text -> [Word] -> Entry
               entryOf menu = \case
-                Plain verb : after -> entryWith menu verb after
+                WordPlain verb : after -> entryWith menu verb after
                 words' -> entryWith menu "" (drop 1 words')
               entryWith :: Text -> Text -> [Word] -> Entry
               entryWith menu verb after =
-                let selectorConditions = concat <$> mapM conditionsOf [selector | Selector selector <- after]
+                let selectorConditions = concat <$> mapM conditionsOf [selector | WordSelector selector <- after]
                     named = case after of
-                      Plain word : _
+                      WordPlain word : _
                         | not ("=" `T.isInfixOf` word) ->
                             if namesAnItem word then Just [("name", word)] else Nothing
                       _ -> Just []
@@ -264,7 +270,7 @@ entriesIn file =
                         entrySection = menu,
                         entryVerb = verb,
                         entrySelects = (++) <$> named <*> selectorConditions,
-                        entryArgs = [argument | Plain word <- after, Just argument <- [argumentOf word]],
+                        entryArgs = [argument | WordPlain word <- after, Just argument <- [argumentOf word]],
                         entryText = body
                       }
               script :: Entry
@@ -283,9 +289,9 @@ entriesIn file =
                 else case T.stripPrefix "/" body of
                   Nothing -> entryOf section (wordsOf body) : go section rest
                   Just _ -> case slashLine body of
-                    OnlyMenu menu -> go menu rest
-                    CommandInMenu menu verbAt -> entryOf menu (wordsOf (T.drop verbAt body)) : go section rest
-                    CommandAtRoot verbAt -> entryOf "" (wordsOf (T.drop verbAt body)) : go section rest
+                    SlashLineOnlyMenu menu -> go menu rest
+                    SlashLineCommandInMenu menu verbAt -> entryOf menu (wordsOf (T.drop verbAt body)) : go section rest
+                    SlashLineCommandAtRoot verbAt -> entryOf "" (wordsOf (T.drop verbAt body)) : go section rest
    in go "" . linesIn
 
 argumentOf :: Text -> Maybe (Text, Text)
@@ -312,10 +318,10 @@ namesAnItem :: Text -> Bool
 namesAnItem word = not ("*" `T.isPrefixOf` word) && not (T.all isDigit word)
 
 data Word
-  = Plain !Text
+  = WordPlain !Text
   | -- | What is between the square brackets that start a word, as it was
     -- written.
-    Selector !Text
+    WordSelector !Text
   deriving (Show, Eq)
 
 -- | Words as RouterOS splits them: on spaces outside quotes and brackets, with
@@ -327,7 +333,7 @@ wordsOf =
   let -- Bytes rather than characters, since an escape spells one byte of what
       -- may be a longer character, and kept backwards so that adding is cheap.
       plain :: [Word8] -> [Word] -> [Word]
-      plain word rest = if null word then rest else Plain (decoded word) : rest
+      plain word rest = if null word then rest else WordPlain (decoded word) : rest
       decoded :: [Word8] -> Text
       decoded = TE.decodeUtf8With TEE.lenientDecode . BS.pack . reverse
       pushChar :: Char -> [Word8] -> [Word8]
@@ -365,7 +371,7 @@ wordsOf =
                 _ -> ([c], rest)
            in case word of
                 Nothing
-                  | brackets' == 0 -> Selector (T.pack (reverse selector)) : outside [] quoted' rest'
+                  | brackets' == 0 -> WordSelector (T.pack (reverse selector)) : outside [] quoted' rest'
                   | otherwise -> inside Nothing (reverse taken ++ selector) brackets' quoted' rest'
                 Just bytes
                   | brackets' == 0 -> outside (foldr pushChar bytes (reverse taken)) quoted' rest'
@@ -384,17 +390,17 @@ conditionsOf :: Text -> Maybe [(Text, Text)]
 conditionsOf selector =
   let condition :: Word -> Maybe (Text, Text)
       condition = \case
-        Plain word -> do
+        WordPlain word -> do
           (key, value) <- argumentOf word
           if not (T.null key)
             && T.all (\c -> isAscii c && (isAlphaNum c || c == '-')) key
             && not (T.any (`elem` ['[', '$']) value)
             then Just (key, value)
             else Nothing
-        Selector _ -> Nothing
+        WordSelector _ -> Nothing
       conditions = case wordsOf selector of
-        Plain "find" : Plain "where" : rest -> Just rest
-        Plain "find" : rest -> Just rest
+        WordPlain "find" : WordPlain "where" : rest -> Just rest
+        WordPlain "find" : rest -> Just rest
         _ -> Nothing
    in conditions >>= mapM condition
 

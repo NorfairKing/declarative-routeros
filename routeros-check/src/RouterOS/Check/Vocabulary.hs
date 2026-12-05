@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE QuasiQuotes #-}
 
@@ -54,9 +55,10 @@ unwrapped = go . map stripCarriage . T.lines
   where
     stripCarriage line = fromMaybe line (T.stripSuffix "\r" line)
 
-    go [] = []
-    go (line : rest) = case T.stripSuffix "\\" line of
-      Nothing -> line : go rest
-      Just beginning -> case rest of
-        [] -> [beginning]
-        (next : more) -> go (T.append beginning (T.stripStart next) : more)
+    go = \case
+      [] -> []
+      line : rest -> case T.stripSuffix "\\" line of
+        Nothing -> line : go rest
+        Just beginning -> case rest of
+          [] -> [beginning]
+          (next : more) -> go (T.append beginning (T.stripStart next) : more)

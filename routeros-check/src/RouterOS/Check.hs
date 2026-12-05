@@ -109,7 +109,7 @@ unseenByTheRouter (Just vocabulary) commands =
         Nothing -> traverse_ validationFailure unseen
         Just _ ->
           when (null unseen) $
-            validationFailure (UntriedWithNothingToExcuse (commandSpan command))
+            validationFailure (ProblemUntriedWithNothingToExcuse (commandSpan command))
     | command <- commands,
       wellFormed command,
       let unseen = unseenIn vocabulary command
@@ -117,11 +117,11 @@ unseenByTheRouter (Just vocabulary) commands =
 
 unseenIn :: Vocabulary -> Command -> [Problem]
 unseenIn vocabulary command
-  | not (knownMenu vocabulary section) = [UnseenMenu (commandSpan command) section]
+  | not (knownMenu vocabulary section) = [ProblemUnseenMenu (commandSpan command) section]
   | otherwise = case knownParameters vocabulary section verb of
-      Nothing -> [UnseenCommand (commandSpan command) section verb]
+      Nothing -> [ProblemUnseenCommand (commandSpan command) section verb]
       Just known ->
-        [ UnseenParameter (commandSpan command) section verb parameter
+        [ ProblemUnseenParameter (commandSpan command) section verb parameter
         | parameter <- Map.keys (commandArgs command),
           not (Set.member parameter known)
         ]
@@ -132,7 +132,7 @@ unseenIn vocabulary command
 untriedWithoutReason :: [Command] -> Validation Problem ()
 untriedWithoutReason commands =
   sequenceA_
-    [ validationFailure (UntriedWithoutReason (commandSpan command))
+    [ validationFailure (ProblemUntriedWithoutReason (commandSpan command))
     | command <- commands,
       Just reason <- [commandUntried command],
       T.null reason
@@ -142,7 +142,7 @@ unknownInterfaces :: Maybe Chassis -> [Command] -> Validation Problem ()
 unknownInterfaces Nothing _ = pure ()
 unknownInterfaces (Just chassis) commands =
   sequenceA_
-    [ validationFailure (UnknownInterface (Located (locatedLocation located) name))
+    [ validationFailure (ProblemUnknownInterface (Located (locatedLocation located) name))
     | command <- commands,
       key <- ["interface", "in-interface", "out-interface", "default-name"],
       Just located <- [Map.lookup key (commandArgs command)],
@@ -160,7 +160,7 @@ unknownSerialPorts :: Maybe Chassis -> [Command] -> Validation Problem ()
 unknownSerialPorts Nothing _ = pure ()
 unknownSerialPorts (Just chassis) commands =
   sequenceA_
-    [ validationFailure (UnknownSerialPort (commandSpan command) index (chassisSerialPorts chassis))
+    [ validationFailure (ProblemUnknownSerialPort (commandSpan command) index (chassisSerialPorts chassis))
     | command <- commands,
       commandSection command == "port",
       locatedValue (commandVerb command) == "set",
@@ -178,7 +178,7 @@ unknownSerialPorts (Just chassis) commands =
 subnetRouterAnycast :: [Command] -> Validation Problem ()
 subnetRouterAnycast commands =
   sequenceA_
-    [ validationFailure (SubnetRouterAnycast (commandSpan command))
+    [ validationFailure (ProblemSubnetRouterAnycast (commandSpan command))
     | command <- commands,
       commandSection command == "ipv6 address",
       locatedValue (commandVerb command) == "add",
@@ -197,7 +197,7 @@ subnetRouterAnycast commands =
 leasesForNoSuchServer :: [Command] -> Validation Problem ()
 leasesForNoSuchServer commands =
   sequenceA_
-    [ validationFailure (LeaseForNoSuchServer located)
+    [ validationFailure (ProblemLeaseForNoSuchServer located)
     | command <- leases commands,
       Just located <- [Map.lookup "server" (commandArgs command)],
       locatedValue located `notElem` servers
@@ -213,7 +213,7 @@ leasesForNoSuchServer commands =
 leasesOutsideTheNetwork :: [Command] -> Validation Problem ()
 leasesOutsideTheNetwork commands =
   sequenceA_
-    [ validationFailure (LeaseOutsideTheNetwork located (map fst networks))
+    [ validationFailure (ProblemLeaseOutsideTheNetwork located (map fst networks))
     | command <- leases commands,
       Just located <- [Map.lookup "address" (commandArgs command)],
       Just address <- [parseIpv4 (locatedValue located)],
@@ -233,7 +233,7 @@ mixedLineEndings script =
   let allLines = T.lines script
       carriage = length (filter ("\r" `T.isSuffixOf`) allLines)
    in when (carriage /= 0 && carriage /= length allLines) $
-        validationFailure (MixedLineEndings carriage (length allLines))
+        validationFailure (ProblemMixedLineEndings carriage (length allLines))
 
 splitAtWayBackIn :: SomeBase File -> Text -> Maybe (Text, Text)
 splitAtWayBackIn file script = do
@@ -290,12 +290,12 @@ notRedeployableBeforeFallible commands =
   case wayBackIn commands of
     Nothing ->
       sequenceA_
-        [ validationFailure (NotRedeployable what)
+        [ validationFailure (ProblemNotRedeployable what)
         | (what, Nothing) <- NE.toList (requiredPieces commands)
         ]
     Just redeployable ->
       sequenceA_
-        [ validationFailure (FallibleBeforeRedeployable (commandSpan command) redeployable)
+        [ validationFailure (ProblemFallibleBeforeRedeployable (commandSpan command) redeployable)
         | command <- commands,
           commandLine command < sourcePositionLine (sourceSpanBegin redeployable),
           selectsSomething command
@@ -316,9 +316,9 @@ wellFormed command =
 malformedCommand :: Command -> Validation Problem ()
 malformedCommand command
   | T.null (commandSection command) =
-      validationFailure (CommandOutsideSection (commandSpan command))
+      validationFailure (ProblemCommandOutsideSection (commandSpan command))
   | locatedValue (commandVerb command) `notElem` knownVerbs =
-      validationFailure (UnknownVerb (commandVerb command))
+      validationFailure (ProblemUnknownVerb (commandVerb command))
   | otherwise = pure ()
 
 leases :: [Command] -> [Command]
@@ -330,14 +330,14 @@ natRules = filter (\c -> commandSection c == "ip firewall nat" && locatedValue (
 duplicateLeaseAddresses :: [Command] -> Validation Problem ()
 duplicateLeaseAddresses commands =
   sequenceA_
-    [ validationFailure (DuplicateLeaseAddress address firstSpan secondSpan)
+    [ validationFailure (ProblemDuplicateLeaseAddress address firstSpan secondSpan)
     | (address, firstSpan, secondSpan) <- duplicatePairs (argOf "address" (leases commands))
     ]
 
 duplicateLeaseMacs :: [Command] -> Validation Problem ()
 duplicateLeaseMacs commands =
   sequenceA_
-    [ validationFailure (DuplicateLeaseMac mac firstSpan secondSpan)
+    [ validationFailure (ProblemDuplicateLeaseMac mac firstSpan secondSpan)
     | (mac, firstSpan, secondSpan) <-
         duplicatePairs
           [(T.toLower mac, macSpan) | (mac, macSpan) <- argOf "mac-address" (leases commands)]
@@ -351,17 +351,17 @@ malformedLeases commands = traverse_ check (leases commands)
        in sequenceA_
             [ if Map.member "address" args
                 then pure ()
-                else validationFailure (LeaseWithoutAddress (commandSpan command)),
+                else validationFailure (ProblemLeaseWithoutAddress (commandSpan command)),
               if Map.member "mac-address" args
                 then pure ()
-                else validationFailure (LeaseWithoutMac (commandSpan command)),
+                else validationFailure (ProblemLeaseWithoutMac (commandSpan command)),
               sequenceA_
-                [ validationFailure (MalformedLeaseAddress located)
+                [ validationFailure (ProblemMalformedLeaseAddress located)
                 | Just located <- [Map.lookup "address" args],
                   not (looksLikeIpv4 (locatedValue located))
                 ],
               sequenceA_
-                [ validationFailure (MalformedLeaseMac located)
+                [ validationFailure (ProblemMalformedLeaseMac located)
                 | Just located <- [Map.lookup "mac-address" args],
                   not (looksLikeMac (locatedValue located))
                 ]
@@ -372,7 +372,7 @@ malformedLeases commands = traverse_ check (leases commands)
 duplicateNatRules :: [Command] -> Validation Problem ()
 duplicateNatRules commands =
   sequenceA_
-    [ validationFailure (DuplicateNatRule key firstSpan secondSpan)
+    [ validationFailure (ProblemDuplicateNatRule key firstSpan secondSpan)
     | (key, firstSpan, secondSpan) <-
         duplicatePairs
           [ ( [ maybe "" locatedValue (Map.lookup field (commandArgs command))
@@ -389,7 +389,7 @@ duplicateNatRules commands =
 useBeforeDefinition :: [Command] -> Validation Problem ()
 useBeforeDefinition commands =
   sequenceA_
-    [ validationFailure (UseBeforeDefinition located definitionSpan)
+    [ validationFailure (ProblemUseBeforeDefinition located definitionSpan)
     | command <- commands,
       key <- referenceKeys,
       Just located <- [Map.lookup key (commandArgs command)],
@@ -412,7 +412,7 @@ referenceKeys =
 duplicateBridgePorts :: [Command] -> Validation Problem ()
 duplicateBridgePorts commands =
   sequenceA_
-    [ validationFailure (DuplicateBridgePort interface firstSpan secondSpan)
+    [ validationFailure (ProblemDuplicateBridgePort interface firstSpan secondSpan)
     | (interface, firstSpan, secondSpan) <-
         duplicatePairs
           (argOf "interface" (filter ((== "interface bridge port") . commandSection) (adds commands)))
@@ -421,7 +421,7 @@ duplicateBridgePorts commands =
 leasesCollidingWithRouter :: [Command] -> Validation Problem ()
 leasesCollidingWithRouter commands =
   sequenceA_
-    [ validationFailure (LeaseCollidesWithRouter located routerSpan)
+    [ validationFailure (ProblemLeaseCollidesWithRouter located routerSpan)
     | command <- leases commands,
       Just located <- [Map.lookup "address" (commandArgs command)],
       Just routerSpan <- [lookup (locatedValue located) routerAddresses]
@@ -437,7 +437,7 @@ leasesCollidingWithRouter commands =
 natToUnleasedAddress :: [Command] -> Validation Problem ()
 natToUnleasedAddress commands =
   sequenceA_
-    [ validationFailure (NatToUnleasedAddress located)
+    [ validationFailure (ProblemNatToUnleasedAddress located)
     | command <- natRules commands,
       fmap locatedValue (Map.lookup "action" (commandArgs command)) == Just "dst-nat",
       Just located <- [Map.lookup "to-addresses" (commandArgs command)],
@@ -460,10 +460,10 @@ hostsWithoutLeases commands hosts = traverse_ check (hostsServedBy commands host
         sequenceA_
           [ if address `elem` leasedAddresses
               then pure ()
-              else validationFailure (HostAddressNotLeased (hostName host) address),
+              else validationFailure (ProblemHostAddressNotLeased (hostName host) address),
             if T.toLower (hostMac host) `elem` leasedMacs
               then pure ()
-              else validationFailure (HostInterfaceNotLeased (hostName host) (hostMac host))
+              else validationFailure (ProblemHostInterfaceNotLeased (hostName host) (hostMac host))
           ]
 
 hostsLeasedElsewhere :: [Command] -> [Host] -> Validation Problem ()
@@ -480,13 +480,13 @@ hostsLeasedElsewhere commands hosts = traverse_ check (hostsServedBy commands ho
     check host = case (hostAddress host, Map.lookup (T.toLower (hostMac host)) addressOfMac) of
       (Just declared, Just leased)
         | declared /= locatedValue leased ->
-            validationFailure (HostLeasedElsewhere (hostName host) declared leased)
+            validationFailure (ProblemHostLeasedElsewhere (hostName host) declared leased)
       _ -> pure ()
 
 hostForwardsMissing :: [Command] -> [Host] -> Validation Problem ()
 hostForwardsMissing commands hosts =
   sequenceA_
-    [ validationFailure (HostForwardMissing (hostName host) (forwardProtocol forward) (forwardPort forward))
+    [ validationFailure (ProblemHostForwardMissing (hostName host) (forwardProtocol forward) (forwardPort forward))
     | host <- hostsServedBy commands hosts,
       Just address <- [hostAddress host],
       let forwarded = forwardsTo commands address,
@@ -497,7 +497,7 @@ hostForwardsMissing commands hosts =
 hostForwardsUndeclared :: [Command] -> [Host] -> Validation Problem ()
 hostForwardsUndeclared commands hosts =
   sequenceA_
-    [ validationFailure (HostForwardUndeclared (hostName host) (forwardProtocol forward) (Located (commandSpan command) (forwardPort forward)))
+    [ validationFailure (ProblemHostForwardUndeclared (hostName host) (forwardProtocol forward) (Located (commandSpan command) (forwardPort forward)))
     | host <- hostsServedBy commands hosts,
       Just address <- [hostAddress host],
       Just declared <- [hostForwards host],

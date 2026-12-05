@@ -30,377 +30,466 @@ import System.Timeout (timeout)
 import Test.Syd
 
 spec :: Spec
-spec = withoutTimeout $
-  describe "over ssh, against a router that is up" $
-    around withRouter $ do
-      it "imports a file, and says that it did" $ \router -> do
-        configuration <- exampleFile [relfile|valid/minimal.rsc|]
-        shouldSucceed "the import"
-          =<< tool (["import"] <> reach router <> [fromAbsFile configuration])
-
-      it "refuses, before importing, a command written on the line of its menu that the router cannot compile" $ \router -> do
-        withSystemTempDir "routeros-import" $ \record -> do
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          let configuration = record </> [relfile|one-line.rsc|]
-          writeFileAsUtf8 configuration $
-            T.unlines
-              [ "/ip firewall filter add action=accept chain=input comment=before",
-                "/ip firewall filter add action=accept chain=input no-such-parameter=yes"
+spec = do
+  -- Bounded, though the tool itself waits for a router indefinitely on
+  -- purpose: a router that is never coming back is a test that never finishes,
+  -- and one that hangs takes the build's lock with it for as long as nobody
+  -- notices.
+  let tool :: [String] -> IO (ExitCode, String)
+      tool arguments = do
+        environment <- getEnvironment
+        let started =
+              (proc "declarative-routeros" arguments)
+                { env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
+                }
+        finished <- timeout (20 * 60 * 1000 * 1000) (readCreateProcessWithExitCode started "")
+        case finished of
+          Nothing ->
+            pure
+              ( ExitFailure 1,
+                unwords ("it never finished:" : "declarative-routeros" : arguments)
+              )
+          Just (code, out, err) -> pure (code, out <> err)
+  -- Every subcommand but @router@ is told which router on the command line,
+  -- and the address is the first positional, so this goes before any file.
+  let reach :: Router -> [String]
+      reach router = ["--username", "admin", "--port", show (routerPort router), "127.0.0.1"]
+  let shouldSucceed :: String -> (ExitCode, String) -> IO ()
+      shouldSucceed what (code, output) = case code of
+        ExitSuccess -> pure ()
+        ExitFailure status ->
+          expectationFailure (unlines [unwords [what, "failed with exit code", concat [show status, ":"]], output])
+  let checkedHalvesOf :: Path Rel Dir -> IO (Path Abs Dir)
+      checkedHalvesOf name = do
+        dir <- resolveDir' . fromMaybe "../checked" =<< lookupEnv "ROUTEROS_CHECKED"
+        pure (dir </> name)
+  let settingsFor :: Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
+      settingsFor router record prefix rest recordInto = do
+        let file = record </> [relfile|router.json|]
+        -- Hands over what it is given, so a test can look it up itself.
+        let postflight = record </> [relfile|postflight|]
+        writeFileAsUtf8 postflight $
+          T.unlines
+            [ "#!/bin/sh",
+              T.pack (unwords ["cp \"$1\"", show (fromAbsFile (record </> [relfile|looked-up-in.rsc|]))])
+            ]
+        permissions <- getPermissions postflight
+        setPermissions postflight (setOwnerExecutable True permissions)
+        encodeFile
+          (fromAbsFile file)
+          ( object
+              [ "name" .= ("held" :: String),
+                "username" .= ("admin" :: String),
+                "address" .= ("127.0.0.1" :: String),
+                "port" .= toInteger (routerPort router),
+                "prefix" .= fromAbsFile prefix,
+                "rest" .= fromAbsFile rest,
+                "checkedAgainst" .= fromAbsFile (record </> [relfile|export-verbose.rsc|]),
+                "recordInto" .= fromAbsDir recordInto,
+                -- What the tool tells a person to run when the router has
+                -- changed: printed, never run, so any command will do.
+                "downloadWith" .= ("declarative-routeros download" :: String),
+                "postflightWith" .= fromAbsFile postflight
               ]
-          exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
-          (code, output) <- tool (["import"] <> reach router <> [fromAbsFile configuration])
-          case code of
-            ExitSuccess ->
-              expectationFailure (unlines ["it imported a line the router cannot compile:", output])
-            ExitFailure _ ->
-              when (not ("no-such-parameter" `isInfixOf` output)) $
-                expectationFailure
-                  (unlines ["it stopped, but without naming what the router does not know:", output])
-          withSystemTempDir "routeros-after" $ \recordAfter -> do
-            shouldSucceed "reading the router afterwards"
-              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
-            exportAfter <- readFileAsUtf8 (recordAfter </> [relfile|export.rsc|])
-            -- RouterOS adds objects of its own for a while after it boots, so
-            -- what the router had before has to still be there, rather than
-            -- be all there is.
-            let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
-            when (not (null removed)) $
-              expectationFailure (unlines ("it changed the router anyway, which no longer has:" : map T.unpack removed))
-            when ("comment=before" `T.isInfixOf` exportAfter) $
-              expectationFailure (unlines ["it imported the line before the one the router cannot compile:", T.unpack exportAfter])
+          )
+        pure file
+  let freePort :: IO PortNumber
+      freePort = bracket (socket AF_INET Stream defaultProtocol) close $ \sock -> do
+        bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
+        socketPort sock
+  let waitUntilReady :: Handle -> IO ()
+      waitUntilReady fromRouter = do
+        line <- TIO.hGetLine fromRouter
+        TIO.putStrLn line
+        if "ready for ssh" `T.isInfixOf` line then pure () else waitUntilReady fromRouter
+  let readiness :: PortNumber -> Started -> IO Router
+      readiness port = \case
+        (Just toRouter, Just fromRouter, _, _) -> do
+          -- Long, because this is a router booting under emulation.
+          ready <- timeout (20 * 60 * 1000 * 1000) (waitUntilReady fromRouter)
+          case ready of
+            Just () -> pure (Router port toRouter)
+            Nothing -> fail "the router never said it was ready for ssh"
+        _ -> fail "the router started without the pipes it was asked for"
+  let boot :: Int -> IO (Router, Started)
+      boot triesLeft = do
+        port <- freePort
+        environment <- getEnvironment
+        command <- resolveFile' . fromMaybe "../vmrouter" =<< lookupEnv "ROUTEROS_VMROUTER"
+        let asked =
+              (proc (fromAbsFile command) [])
+                { std_in = CreatePipe,
+                  std_out = CreatePipe,
+                  env =
+                    Just $
+                      environment
+                        <> [("VMTEST_SSHPORT", show port), ("VMTEST_HOLD", "1")]
+                }
+        started <- createProcess asked
+        came <- tryAny (readiness port started)
+        case came of
+          Right router -> pure (router, started)
+          Left complaint -> do
+            cleanupProcess started
+            if triesLeft > 1
+              then do
+                TIO.putStrLn
+                  (T.pack (unwords ["no router on port", concat [show port, ":"], displayException complaint]))
+                boot (triesLeft - 1)
+              else throwIO complaint
+  -- Stopping an already-gone process would replace whatever a test was
+  -- failing about with a broken pipe.
+  let shutDown :: Router -> Started -> IO ()
+      shutDown router started = do
+        let told :: IO ()
+            told = do
+              hPutStrLn (routerStop router) "stop"
+              hFlush (routerStop router)
+        told `catchAny` (\_ -> pure ()) `finally` cleanupProcess started
+  let withRouter :: (Router -> IO ()) -> IO ()
+      withRouter act = do
+        -- A port is chosen by binding one and letting go of it, so between
+        -- that and qemu taking it something else can.
+        -- Indistinguishable from a router that would not boot, and both are
+        -- answered by trying again somewhere else.
+        (router, started) <- boot 3
+        act router `finally` shutDown router started
 
-      -- The router is asked before anything is applied, so whatever the file
-      -- creates is not there yet when the lines using it are asked about.
-      it "imports a file that uses what it creates" $ \router -> do
-        withSystemTempDir "routeros-import" $ \dir -> do
-          let configuration = dir </> [relfile|creates.rsc|]
-          writeFileAsUtf8 configuration $
-            T.unlines
-              [ "/interface bridge",
-                "add name=created",
-                "/ip address",
-                "add address=10.9.9.1/24 interface=created"
-              ]
+  withoutTimeout $
+    describe "over ssh, against a router that is up" $
+      around withRouter $ do
+        it "imports a file, and says that it did" $ \router -> do
+          examples <- resolveDir' . fromMaybe "../examples" =<< lookupEnv "ROUTEROS_CHECK_EXAMPLES"
+          let configuration = examples </> [relfile|valid/minimal.rsc|]
           shouldSucceed "the import"
             =<< tool (["import"] <> reach router <> [fromAbsFile configuration])
 
-      it "resets into one half, waits, and imports the other onto what came up" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        shouldSucceed "the reset"
-          =<< tool
-            (["reset-into"] <> reach router <> [fromAbsFile (halves </> [relfile|prefix.rsc|])])
-        shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
-        shouldSucceed "the second stage"
-          =<< tool
-            (["import"] <> reach router <> [fromAbsFile (halves </> [relfile|rest.rsc|])])
+        it "refuses, before importing, a command written on the line of its menu that the router cannot compile" $ \router -> do
+          withSystemTempDir "routeros-import" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let configuration = record </> [relfile|one-line.rsc|]
+            writeFileAsUtf8 configuration $
+              T.unlines
+                [ "/ip firewall filter add action=accept chain=input comment=before",
+                  "/ip firewall filter add action=accept chain=input no-such-parameter=yes"
+                ]
+            exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+            (code, output) <- tool (["import"] <> reach router <> [fromAbsFile configuration])
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it imported a line the router cannot compile:", output])
+              ExitFailure _ ->
+                when (not ("no-such-parameter" `isInfixOf` output)) $
+                  expectationFailure
+                    (unlines ["it stopped, but without naming what the router does not know:", output])
+            withSystemTempDir "routeros-after" $ \recordAfter -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
+              exportAfter <- readFileAsUtf8 (recordAfter </> [relfile|export.rsc|])
+              -- RouterOS adds objects of its own for a while after it boots, so
+              -- what the router had before has to still be there, rather than
+              -- be all there is.
+              let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
+              when (not (null removed)) $
+                expectationFailure (unlines ("it changed the router anyway, which no longer has:" : map T.unpack removed))
+              when ("comment=before" `T.isInfixOf` exportAfter) $
+                expectationFailure (unlines ["it imported the line before the one the router cannot compile:", T.unpack exportAfter])
 
-      -- The one command that ever runs against a router anybody owns.
-      it "applies both halves and records what the router became" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          -- For this router, whatever it says about itself right now.
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          settings <-
-            settingsFor
-              router
-              record
-              (halves </> [relfile|prefix.rsc|])
-              (halves </> [relfile|rest.rsc|])
-              record
-          shouldSucceed "applying both halves"
-            =<< tool ["router", "--settings", fromAbsFile settings, "--yes"]
-          exportVerbose <- readFileAsUtf8 (record </> [relfile|export-verbose.rsc|])
-          lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
-          when (lookedUpIn /= exportVerbose) $
-            expectationFailure "the post-flight was not given what the deployment recorded"
-          -- A record missing one is a check that does not run the next time.
-          for_
-            [ [relfile|export.rsc|],
-              [relfile|export-verbose.rsc|],
-              [relfile|chassis.json|]
-            ]
-            $ \name -> do
-              written <- doesFileExist (record </> name)
-              when (not written) $
-                expectationFailure (unwords [fromRelFile name, "was not recorded"])
+        -- The router is asked before anything is applied, so whatever the file
+        -- creates is not there yet when the lines using it are asked about.
+        it "imports a file that uses what it creates" $ \router -> do
+          withSystemTempDir "routeros-import" $ \dir -> do
+            let configuration = dir </> [relfile|creates.rsc|]
+            writeFileAsUtf8 configuration $
+              T.unlines
+                [ "/interface bridge",
+                  "add name=created",
+                  "/ip address",
+                  "add address=10.9.9.1/24 interface=created"
+                ]
+            shouldSucceed "the import"
+              =<< tool (["import"] <> reach router <> [fromAbsFile configuration])
 
-      -- A router drops the connection that told it to reset, sometimes before
-      -- that connection has said anything, and whatever deployed it can go
-      -- away at any point after.
-      -- Neither may leave the router with the half that gets you back in and
-      -- without the other.
-      it "finishes a deployment on the router itself when whatever deployed it goes away right after the reset" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          let prefix = halves </> [relfile|prefix.rsc|]
-          let rest = halves </> [relfile|rest.rsc|]
-          settings <- settingsFor router record prefix rest record
-          environment <- getEnvironment
-          let deployment =
-                (proc "declarative-routeros" ["router", "--settings", fromAbsFile settings, "--yes"])
-                  { std_out = CreatePipe,
-                    env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
-                  }
-          bracket (createProcess deployment) cleanupProcess $ \case
-            (_, Just fromDeployment, _, deploying) -> do
-              let untilTheReset = do
-                    line <- TIO.hGetLine fromDeployment
-                    TIO.putStrLn line
-                    when (not ("waiting for the router to have reset" `T.isInfixOf` line)) untilTheReset
-              reset <- timeout (20 * 60 * 1000 * 1000) untilTheReset
-              when (reset /= Just ()) $
-                expectationFailure "the deployment never said it had told the router to reset"
-              terminateProcess deploying
-              _ <- waitForProcess deploying
-              pure ()
-            _ -> expectationFailure "the deployment started without the pipe it was asked for"
+        it "resets into one half, waits, and imports the other onto what came up" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          shouldSucceed "the reset"
+            =<< tool
+              (["reset-into"] <> reach router <> [fromAbsFile (halves </> [relfile|prefix.rsc|])])
           shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
-          asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
-          -- The router may still be importing when it first answers.
-          let lookUp :: Int -> IO [Entry]
-              lookUp triesLeft = withSystemTempDir "routeros-after" $ \recordAfter -> do
-                shouldSucceed "reading the router afterwards"
-                  =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
-                let exportVerbose = recordAfter </> [relfile|export-verbose.rsc|]
-                has <- entriesIn (Abs exportVerbose) <$> readFileAsUtf8 exportVerbose
-                case missing asked has of
-                  [] -> pure []
-                  stillMissing
-                    | triesLeft <= 1 -> pure stillMissing
-                    | otherwise -> do
-                        threadDelay (10 * 1000 * 1000)
-                        lookUp (triesLeft - 1)
-          lookUp 60 `shouldReturn` []
+          shouldSucceed "the second stage"
+            =<< tool
+              (["import"] <> reach router <> [fromAbsFile (halves </> [relfile|rest.rsc|])])
 
-      it "redeploys, when forced, a router a deployment left half way" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          let prefix = halves </> [relfile|prefix.rsc|]
-          settings <-
-            settingsFor
-              router
-              record
-              prefix
-              (halves </> [relfile|rest.rsc|])
-              record
-          shouldSucceed "leaving the router half way"
-            =<< tool (["reset-into"] <> reach router <> [fromAbsFile prefix])
-          shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
-          (code, output) <-
-            tool ["router", "--settings", fromAbsFile settings, "--yes"]
-          case code of
-            ExitSuccess ->
-              expectationFailure (unlines ["it deployed against a router it had not read:", output])
-            ExitFailure _ ->
-              when (not ("--force" `isInfixOf` output)) $
-                expectationFailure
-                  (unlines ["it stopped without saying how to redeploy anyway:", output])
-          shouldSucceed "redeploying, forced"
-            =<< tool ["router", "--settings", fromAbsFile settings, "--yes", "--force"]
-          exportVerbose <- readFileAsUtf8 (record </> [relfile|export-verbose.rsc|])
-          lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
-          when (lookedUpIn /= exportVerbose) $
-            expectationFailure "the forced deployment did not record what it looked up"
-
-      -- Any way of ending up without a command the file gave will do, and a file
-      -- that takes its own rule away again is one the router accepts every
-      -- line of.
-      it "fails a deployment the post-flight finds commands missing from, and the post-flight names them" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          let rest = record </> [relfile|taken-away.rsc|]
-          writeFileAsUtf8 rest $
-            T.unlines
-              [ "/ip firewall filter",
-                "add action=accept chain=input comment=taken-away-again",
-                "remove [ find comment=taken-away-again ]"
+        -- The one command that ever runs against a router anybody owns.
+        it "applies both halves and records what the router became" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            -- For this router, whatever it says about itself right now.
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            settings <-
+              settingsFor
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                (halves </> [relfile|rest.rsc|])
+                record
+            shouldSucceed "applying both halves"
+              =<< tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            exportVerbose <- readFileAsUtf8 (record </> [relfile|export-verbose.rsc|])
+            lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
+            when (lookedUpIn /= exportVerbose) $
+              expectationFailure "the post-flight was not given what the deployment recorded"
+            -- A record missing one is a check that does not run the next time.
+            for_
+              [ [relfile|export.rsc|],
+                [relfile|export-verbose.rsc|],
+                [relfile|chassis.json|]
               ]
-          settings <-
-            settingsFor
-              router
-              record
-              (halves </> [relfile|prefix.rsc|])
-              rest
-              record
-          recordBefore <- mapM (readFileAsUtf8 . (record </>)) [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
-          let lookedUpIn = record </> [relfile|looked-up-in.rsc|]
-          writeFileAsUtf8 (record </> [relfile|postflight|]) $
-            T.unlines
-              [ "#!/bin/sh",
-                T.pack (unwords ["cp \"$1\"", show (fromAbsFile lookedUpIn)]),
-                "exit 1"
-              ]
-          (code, output) <-
-            tool ["router", "--settings", fromAbsFile settings, "--yes"]
-          case code of
-            ExitSuccess ->
-              expectationFailure
-                (unlines ["it called a router done though its post-flight failed:", output])
-            ExitFailure _ ->
-              when (not ("--force" `isInfixOf` output)) $
+              $ \name -> do
+                written <- doesFileExist (record </> name)
+                when (not written) $
+                  expectationFailure (unwords [fromRelFile name, "was not recorded"])
+
+        -- A router drops the connection that told it to reset, sometimes before
+        -- that connection has said anything, and whatever deployed it can go
+        -- away at any point after.
+        -- Neither may leave the router with the half that gets you back in and
+        -- without the other.
+        it "finishes a deployment on the router itself when whatever deployed it goes away right after the reset" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let prefix = halves </> [relfile|prefix.rsc|]
+            let rest = halves </> [relfile|rest.rsc|]
+            settings <- settingsFor router record prefix rest record
+            environment <- getEnvironment
+            let deployment =
+                  (proc "declarative-routeros" ["router", "--settings", fromAbsFile settings, "--yes"])
+                    { std_out = CreatePipe,
+                      env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
+                    }
+            bracket (createProcess deployment) cleanupProcess $ \case
+              (_, Just fromDeployment, _, deploying) -> do
+                let untilTheReset = do
+                      line <- TIO.hGetLine fromDeployment
+                      TIO.putStrLn line
+                      when (not ("waiting for the router to have reset" `T.isInfixOf` line)) untilTheReset
+                reset <- timeout (20 * 60 * 1000 * 1000) untilTheReset
+                when (reset /= Just ()) $
+                  expectationFailure "the deployment never said it had told the router to reset"
+                terminateProcess deploying
+                _ <- waitForProcess deploying
+                pure ()
+              _ -> expectationFailure "the deployment started without the pipe it was asked for"
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
+            -- The router may still be importing when it first answers.
+            let lookUp :: Int -> IO [Entry]
+                lookUp triesLeft = withSystemTempDir "routeros-after" $ \recordAfter -> do
+                  shouldSucceed "reading the router afterwards"
+                    =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
+                  let exportVerbose = recordAfter </> [relfile|export-verbose.rsc|]
+                  has <- entriesIn (Abs exportVerbose) <$> readFileAsUtf8 exportVerbose
+                  case missing asked has of
+                    [] -> pure []
+                    stillMissing
+                      | triesLeft <= 1 -> pure stillMissing
+                      | otherwise -> do
+                          threadDelay (10 * 1000 * 1000)
+                          lookUp (triesLeft - 1)
+            lookUp 60 `shouldReturn` []
+
+        it "redeploys, when forced, a router a deployment left half way" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let prefix = halves </> [relfile|prefix.rsc|]
+            settings <-
+              settingsFor
+                router
+                record
+                prefix
+                (halves </> [relfile|rest.rsc|])
+                record
+            shouldSucceed "leaving the router half way"
+              =<< tool (["reset-into"] <> reach router <> [fromAbsFile prefix])
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it deployed against a router it had not read:", output])
+              ExitFailure _ ->
+                when (not ("--force" `isInfixOf` output)) $
+                  expectationFailure
+                    (unlines ["it stopped without saying how to redeploy anyway:", output])
+            shouldSucceed "redeploying, forced"
+              =<< tool ["router", "--settings", fromAbsFile settings, "--yes", "--force"]
+            exportVerbose <- readFileAsUtf8 (record </> [relfile|export-verbose.rsc|])
+            lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
+            when (lookedUpIn /= exportVerbose) $
+              expectationFailure "the forced deployment did not record what it looked up"
+
+        -- Any way of ending up without a command the file gave will do, and a file
+        -- that takes its own rule away again is one the router accepts every
+        -- line of.
+        it "fails a deployment the post-flight finds commands missing from, and the post-flight names them" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|taken-away.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=accept chain=input comment=taken-away-again",
+                  "remove [ find comment=taken-away-again ]"
+                ]
+            settings <-
+              settingsFor
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            recordBefore <- mapM (readFileAsUtf8 . (record </>)) [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
+            let lookedUpIn = record </> [relfile|looked-up-in.rsc|]
+            writeFileAsUtf8 (record </> [relfile|postflight|]) $
+              T.unlines
+                [ "#!/bin/sh",
+                  T.pack (unwords ["cp \"$1\"", show (fromAbsFile lookedUpIn)]),
+                  "exit 1"
+                ]
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            case code of
+              ExitSuccess ->
                 expectationFailure
-                  (unlines ["it stopped without saying how to redeploy:", output])
-          -- The checks read the record, and a record of a router that is not
-          -- what its configuration says is one they refuse that configuration
-          -- over, which is the one the next deployment needs.
-          recordAfter <- mapM (readFileAsUtf8 . (record </>)) [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
-          when (recordAfter /= recordBefore) $
-            expectationFailure "it recorded a router its post-flight failed"
-          let prefix = halves </> [relfile|prefix.rsc|]
-          asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
-          has <- entriesIn (Abs lookedUpIn) <$> readFileAsUtf8 lookedUpIn
-          missing asked has
-            `shouldBe` [ Entry
-                           { entryFile = Abs rest,
-                             entryLine = 2,
-                             entrySection = "ip firewall filter",
-                             entryVerb = "add",
-                             entrySelects = Just [],
-                             entryArgs = [("action", "accept"), ("chain", "input"), ("comment", "taken-away-again")],
-                             entryText = "add action=accept chain=input comment=taken-away-again"
-                           }
-                       ]
-          -- What RouterOS adds of its own after a reset is not in the firewall,
-          -- and a remove of what is not there leaves nothing over.
-          (outOfOrder asked has, unasked asked has, leftOver asked has) `shouldBe` ([], [], [])
+                  (unlines ["it called a router done though its post-flight failed:", output])
+              ExitFailure _ ->
+                when (not ("--force" `isInfixOf` output)) $
+                  expectationFailure
+                    (unlines ["it stopped without saying how to redeploy:", output])
+            -- The checks read the record, and a record of a router that is not
+            -- what its configuration says is one they refuse that configuration
+            -- over, which is the one the next deployment needs.
+            recordAfter <- mapM (readFileAsUtf8 . (record </>)) [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
+            when (recordAfter /= recordBefore) $
+              expectationFailure "it recorded a router its post-flight failed"
+            let prefix = halves </> [relfile|prefix.rsc|]
+            asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
+            has <- entriesIn (Abs lookedUpIn) <$> readFileAsUtf8 lookedUpIn
+            missing asked has
+              `shouldBe` [ Entry
+                             { entryFile = Abs rest,
+                               entryLine = 2,
+                               entrySection = "ip firewall filter",
+                               entryVerb = "add",
+                               entrySelects = Just [],
+                               entryArgs = [("action", "accept"), ("chain", "input"), ("comment", "taken-away-again")],
+                               entryText = "add action=accept chain=input comment=taken-away-again"
+                             }
+                         ]
+            -- What RouterOS adds of its own after a reset is not in the firewall,
+            -- and a remove of what is not there leaves nothing over.
+            (outOfOrder asked has, unasked asked has, leftOver asked has) `shouldBe` ([], [], [])
 
-      -- The router it is checked against has to be the router, or the staleness
-      -- gate fires first and this passes for a reason it is not testing.
-      it "refuses a half that is not there, rather than deploying the other one" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          settings <-
-            settingsFor
-              router
-              record
-              (halves </> [relfile|prefix.rsc|])
-              (record </> [relfile|there-is-no-such-half.rsc|])
-              record
-          (code, output) <-
-            tool ["router", "--settings", fromAbsFile settings, "--yes"]
-          case code of
-            ExitSuccess ->
-              expectationFailure
-                (unlines ["it deployed anyway, with half the configuration missing:", output])
-            ExitFailure _ ->
-              when (not ("there-is-no-such-half.rsc" `isInfixOf` output)) $
+        -- The router it is checked against has to be the router, or the staleness
+        -- gate fires first and this passes for a reason it is not testing.
+        it "refuses a half that is not there, rather than deploying the other one" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            settings <-
+              settingsFor
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                (record </> [relfile|there-is-no-such-half.rsc|])
+                record
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            case code of
+              ExitSuccess ->
                 expectationFailure
-                  (unlines ["it stopped, but not over the missing half:", output])
+                  (unlines ["it deployed anyway, with half the configuration missing:", output])
+              ExitFailure _ ->
+                when (not ("there-is-no-such-half.rsc" `isInfixOf` output)) $
+                  expectationFailure
+                    (unlines ["it stopped, but not over the missing half:", output])
 
-      -- The checks pass a word the router has never used when it is marked
-      -- untried, and the vm may run another RouterOS than the router, so the
-      -- router is the only one left to ask.
-      it "refuses, before resetting, a half the router cannot compile" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          shouldSucceed "reading the router first"
-            =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-          let rest = record </> [relfile|unknown-parameter.rsc|]
-          writeFileAsUtf8 rest $
-            T.unlines
-              [ "/ip firewall filter",
-                "add action=accept chain=input no-such-parameter=yes"
-              ]
-          settings <-
-            settingsFor
-              router
-              record
-              (halves </> [relfile|prefix.rsc|])
-              rest
-              record
-          exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
-          (code, output) <-
-            tool ["router", "--settings", fromAbsFile settings, "--yes"]
-          case code of
-            ExitSuccess ->
-              expectationFailure (unlines ["it deployed a half the router cannot compile:", output])
-            ExitFailure _ ->
-              when (not ("no-such-parameter" `isInfixOf` output)) $
-                expectationFailure
-                  (unlines ["it stopped, but without naming what the router does not know:", output])
-          withSystemTempDir "routeros-after" $ \recordAfter -> do
-            shouldSucceed "reading the router afterwards"
-              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
-            exportAfter <- readFileAsUtf8 (recordAfter </> [relfile|export.rsc|])
-            -- RouterOS adds objects of its own for a while after it boots, so
-            -- what the router had before has to still be there, rather than
-            -- be all there is.
-            let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
-            when (not (null removed)) $
-              expectationFailure (unlines ("it changed the router anyway, which no longer has:" : map T.unpack removed))
+        -- The checks pass a word the router has never used when it is marked
+        -- untried, and the vm may run another RouterOS than the router, so the
+        -- router is the only one left to ask.
+        it "refuses, before resetting, a half the router cannot compile" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|unknown-parameter.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=accept chain=input no-such-parameter=yes"
+                ]
+            settings <-
+              settingsFor
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it deployed a half the router cannot compile:", output])
+              ExitFailure _ ->
+                when (not ("no-such-parameter" `isInfixOf` output)) $
+                  expectationFailure
+                    (unlines ["it stopped, but without naming what the router does not know:", output])
+            withSystemTempDir "routeros-after" $ \recordAfter -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfter])
+              exportAfter <- readFileAsUtf8 (recordAfter </> [relfile|export.rsc|])
+              -- RouterOS adds objects of its own for a while after it boots, so
+              -- what the router had before has to still be there, rather than
+              -- be all there is.
+              let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
+              when (not (null removed)) $
+                expectationFailure (unlines ("it changed the router anyway, which no longer has:" : map T.unpack removed))
 
-      it "refuses a router that is not the one the checks read" $ \router -> do
-        halves <- checkedHalvesOf [reldir|reachable|]
-        withSystemTempDir "routeros-applied" $ \record -> do
-          -- No export in the record, so what it was checked against is not this
-          -- router.
-          settings <-
-            settingsFor
-              router
-              record
-              (halves </> [relfile|prefix.rsc|])
-              (halves </> [relfile|rest.rsc|])
-              record
-          writeFileAsUtf8 (record </> [relfile|export-verbose.rsc|]) "not this router"
-          (code, output) <-
-            tool ["router", "--settings", fromAbsFile settings, "--yes"]
-          case code of
-            ExitSuccess ->
-              expectationFailure (unlines ["it deployed against a router it had not read:", output])
-            ExitFailure _ -> do
-              when (not ("download" `isInfixOf` output)) $
-                expectationFailure
-                  (unlines ["it stopped without saying how to fix it:", output])
-              recorded <- doesFileExist (record </> [relfile|export.rsc|])
-              when recorded $
-                expectationFailure "it recorded a deployment it refused to do"
-
-settingsFor :: Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
-settingsFor router record prefix rest recordInto = do
-  let file = record </> [relfile|router.json|]
-  -- Hands over what it is given, so a test can look it up itself.
-  let postflight = record </> [relfile|postflight|]
-  writeFileAsUtf8 postflight $
-    T.unlines
-      [ "#!/bin/sh",
-        T.pack (unwords ["cp \"$1\"", show (fromAbsFile (record </> [relfile|looked-up-in.rsc|]))])
-      ]
-  permissions <- getPermissions postflight
-  setPermissions postflight (setOwnerExecutable True permissions)
-  encodeFile
-    (fromAbsFile file)
-    ( object
-        [ "name" .= ("held" :: String),
-          "username" .= ("admin" :: String),
-          "address" .= ("127.0.0.1" :: String),
-          "port" .= toInteger (routerPort router),
-          "prefix" .= fromAbsFile prefix,
-          "rest" .= fromAbsFile rest,
-          "checkedAgainst" .= fromAbsFile (record </> [relfile|export-verbose.rsc|]),
-          "recordInto" .= fromAbsDir recordInto,
-          -- What the tool tells a person to run when the router has changed:
-          -- printed, never run, so any command will do.
-          "downloadWith" .= ("declarative-routeros download" :: String),
-          "postflightWith" .= fromAbsFile postflight
-        ]
-    )
-  pure file
-
-shouldSucceed :: String -> (ExitCode, String) -> IO ()
-shouldSucceed what (code, output) = case code of
-  ExitSuccess -> pure ()
-  ExitFailure status ->
-    expectationFailure (unlines [unwords [what, "failed with exit code", concat [show status, ":"]], output])
+        it "refuses a router that is not the one the checks read" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            -- No export in the record, so what it was checked against is not this
+            -- router.
+            settings <-
+              settingsFor
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                (halves </> [relfile|rest.rsc|])
+                record
+            writeFileAsUtf8 (record </> [relfile|export-verbose.rsc|]) "not this router"
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it deployed against a router it had not read:", output])
+              ExitFailure _ -> do
+                when (not ("download" `isInfixOf` output)) $
+                  expectationFailure
+                    (unlines ["it stopped without saying how to fix it:", output])
+                recorded <- doesFileExist (record </> [relfile|export.rsc|])
+                when recorded $
+                  expectationFailure "it recorded a deployment it refused to do"
 
 data Router = Router
   { -- | What the router's ssh is forwarded to, since a vm on a user-mode
@@ -411,106 +500,3 @@ data Router = Router
   }
 
 type Started = (Maybe Handle, Maybe Handle, Maybe Handle, ProcessHandle)
-
-withRouter :: (Router -> IO ()) -> IO ()
-withRouter act = do
-  (router, started) <- boot triesForAPort
-  act router `finally` shutDown router started
-
--- | A port is chosen by binding one and letting go of it, so between that and
--- qemu taking it something else can. Indistinguishable from a router that would
--- not boot, and both are answered by trying again somewhere else.
-triesForAPort :: Int
-triesForAPort = 3
-
-boot :: Int -> IO (Router, Started)
-boot triesLeft = do
-  port <- freePort
-  environment <- getEnvironment
-  command <- resolveFile' . fromMaybe "../vmrouter" =<< lookupEnv "ROUTEROS_VMROUTER"
-  let asked =
-        (proc (fromAbsFile command) [])
-          { std_in = CreatePipe,
-            std_out = CreatePipe,
-            env =
-              Just $
-                environment
-                  <> [("VMTEST_SSHPORT", show port), ("VMTEST_HOLD", "1")]
-          }
-  started <- createProcess asked
-  came <- tryAny (readiness port started)
-  case came of
-    Right router -> pure (router, started)
-    Left complaint -> do
-      cleanupProcess started
-      if triesLeft > 1
-        then do
-          TIO.putStrLn
-            (T.pack (unwords ["no router on port", concat [show port, ":"], displayException complaint]))
-          boot (triesLeft - 1)
-        else throwIO complaint
-
-readiness :: PortNumber -> Started -> IO Router
-readiness port started = case started of
-  (Just toRouter, Just fromRouter, _, _) -> do
-    -- Long, because this is a router booting under emulation.
-    ready <- timeout (20 * 60 * 1000 * 1000) (waitUntilReady fromRouter)
-    case ready of
-      Just () -> pure (Router port toRouter)
-      Nothing -> fail "the router never said it was ready for ssh"
-  _ -> fail "the router started without the pipes it was asked for"
-
--- | Stopping an already-gone process would replace whatever a test was failing
--- about with a broken pipe.
-shutDown :: Router -> Started -> IO ()
-shutDown router started =
-  told `catchAny` (\_ -> pure ()) `finally` cleanupProcess started
-  where
-    told = do
-      hPutStrLn (routerStop router) "stop"
-      hFlush (routerStop router)
-
-waitUntilReady :: Handle -> IO ()
-waitUntilReady fromRouter = do
-  line <- TIO.hGetLine fromRouter
-  TIO.putStrLn line
-  if "ready for ssh" `T.isInfixOf` line then pure () else waitUntilReady fromRouter
-
--- | Bounded, though the tool itself waits for a router indefinitely on purpose:
--- a router that is never coming back is a test that never finishes, and one
--- that hangs takes the build's lock with it for as long as nobody notices.
-tool :: [String] -> IO (ExitCode, String)
-tool arguments = do
-  environment <- getEnvironment
-  let started =
-        (proc "declarative-routeros" arguments)
-          { env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
-          }
-  finished <- timeout (20 * 60 * 1000 * 1000) (readCreateProcessWithExitCode started "")
-  case finished of
-    Nothing ->
-      pure
-        ( ExitFailure 1,
-          unwords ("it never finished:" : "declarative-routeros" : arguments)
-        )
-    Just (code, out, err) -> pure (code, out <> err)
-
--- | Every subcommand but @router@ is told which router on the command line,
--- and the address is the first positional, so this goes before any file.
-reach :: Router -> [String]
-reach router = ["--username", "admin", "--port", show (routerPort router), "127.0.0.1"]
-
-freePort :: IO PortNumber
-freePort = bracket (socket AF_INET Stream defaultProtocol) close $ \sock -> do
-  bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
-  socketPort sock
-
-exampleFile :: Path Rel File -> IO (Path Abs File)
-exampleFile name = do
-  dir <- resolveDir' . fromMaybe "../examples" =<< lookupEnv "ROUTEROS_CHECK_EXAMPLES"
-  pure (dir </> name)
-
-checkedHalvesOf :: Path Rel Dir -> IO (Path Abs Dir)
-checkedHalvesOf name = do
-  dir <- resolveDir' . fromMaybe "../checked" =<< lookupEnv "ROUTEROS_CHECKED"
-  pure (dir </> name)

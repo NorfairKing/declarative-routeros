@@ -1,7 +1,7 @@
 {
   description = "declarative-routeros";
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs?ref=nixos-26.11";
     pre-commit-hooks.url = "github:cachix/pre-commit-hooks.nix";
     hopinion.url = "github:NorfairKing/hopinion";
     hopinion.flake = false;
@@ -45,6 +45,7 @@
       apps.${system}.update-chr-images = {
         type = "app";
         program = "${pkgs.declarative-routeros.routeros-check}/bin/update-chr-images";
+        meta.description = "Print the arm64 CHR images MikroTik builds, for nix/chr-images.json";
       };
 
       checks.${system} = {

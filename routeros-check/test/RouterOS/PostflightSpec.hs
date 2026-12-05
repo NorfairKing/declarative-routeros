@@ -17,19 +17,35 @@ spec = do
   describe "linesIn" $ do
     it "joins a wrapped line onto its first, without the indent of the next" $
       linesIn "/tool netwatch\r\nadd comment=adguard down-script=\"/ip fi\\\r\n    rewall nat\"\r\n"
-        `shouldBe` [ Line {lineNumber = 1, lineBody = "/tool netwatch"},
-                     Line {lineNumber = 2, lineBody = "add comment=adguard down-script=\"/ip firewall nat\""}
+        `shouldBe` [ Line
+                       { lineNumber = 1,
+                         lineBody = "/tool netwatch"
+                       },
+                     Line
+                       { lineNumber = 2,
+                         lineBody = "add comment=adguard down-script=\"/ip firewall nat\""
+                       }
                    ]
 
     it "keeps a block whole, with its lines apart" $
       linesIn ":foreach i in={1;2} do={\n/ip address add address=10.0.0.$i/24\n}\n/system identity\n"
-        `shouldBe` [ Line {lineNumber = 1, lineBody = ":foreach i in={1;2} do={\n/ip address add address=10.0.0.$i/24\n}"},
-                     Line {lineNumber = 4, lineBody = "/system identity"}
+        `shouldBe` [ Line
+                       { lineNumber = 1,
+                         lineBody = ":foreach i in={1;2} do={\n/ip address add address=10.0.0.$i/24\n}"
+                       },
+                     Line
+                       { lineNumber = 4,
+                         lineBody = "/system identity"
+                       }
                    ]
 
     it "leaves out comments and blank lines" $
       linesIn "# a comment\n\n/ip firewall nat\n"
-        `shouldBe` [Line {lineNumber = 3, lineBody = "/ip firewall nat"}]
+        `shouldBe` [ Line
+                       { lineNumber = 3,
+                         lineBody = "/ip firewall nat"
+                       }
+                   ]
 
   describe "entriesIn" $ do
     it "reads a wrapped line as one command from its first line" $
@@ -143,27 +159,27 @@ spec = do
   describe "wordsOf" $ do
     it "takes away quotes and escapes, and keeps selectors as written" $
       wordsOf "set [ find default=yes ] comment=\"a b\" script=\"x [find where c=\\\"d\\\"]\\_e\" mtu=1500"
-        `shouldBe` [ Plain "set",
-                     Selector " find default=yes ",
-                     Plain "comment=a b",
-                     Plain "script=x [find where c=\"d\"] e",
-                     Plain "mtu=1500"
+        `shouldBe` [ WordPlain "set",
+                     WordSelector " find default=yes ",
+                     WordPlain "comment=a b",
+                     WordPlain "script=x [find where c=\"d\"] e",
+                     WordPlain "mtu=1500"
                    ]
 
     it "keeps brackets in the middle of a word as part of it" $
       wordsOf "set interface=[/interface get [find comment=\"a b\"] name] mtu=1500"
-        `shouldBe` [ Plain "set",
-                     Plain "interface=[/interface get [find comment=\"a b\"] name]",
-                     Plain "mtu=1500"
+        `shouldBe` [ WordPlain "set",
+                     WordPlain "interface=[/interface get [find comment=\"a b\"] name]",
+                     WordPlain "mtu=1500"
                    ]
 
     it "spells bytes in hex" $
       wordsOf "set comment=caf\\C3\\A9 name=\"a\\41\""
-        `shouldBe` [Plain "set", Plain "comment=caf\233", Plain "name=aA"]
+        `shouldBe` [WordPlain "set", WordPlain "comment=caf\233", WordPlain "name=aA"]
 
     it "splits words of letters on spaces" $
       forAll (listOf1 (T.pack <$> listOf1 (elements ['a' .. 'z']))) $ \plainWords ->
-        wordsOf (T.unwords plainWords) `shouldBe` map Plain plainWords
+        wordsOf (T.unwords plainWords) `shouldBe` map WordPlain plainWords
 
   describe "conditionsOf" $ do
     it "is what a selector asks to be equal" $
@@ -390,11 +406,11 @@ spec = do
     it "is as configured for a router that has its configuration in itself" $
       forAll (listOf (T.pack <$> listOf1 (elements ['a' .. 'c']))) $ \names ->
         let entries = configuration (T.unlines ("/ip firewall filter" : [T.concat ["add chain=input comment=", name] | name <- names]))
-         in reportOutcome (lookUp entries entries) `shouldBe` AsConfigured
+         in reportOutcome (lookUp entries entries) `shouldBe` OutcomeAsConfigured
 
     it "is not as configured for a router that lacks a command" $
       reportOutcome (lookUp (configuration "/system identity\nset name=wanted\n") [])
-        `shouldBe` NotAsConfigured
+        `shouldBe` OutcomeNotAsConfigured
 
   describe "renderReport" $ do
     let configuration = entriesIn (Rel [relfile|configuration.rsc|])

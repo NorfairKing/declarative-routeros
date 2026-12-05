@@ -24,23 +24,22 @@ import System.Exit (exitFailure)
 import System.IO (Handle, hSetEncoding, utf8)
 
 data Validation e a
-  = Failure !(NonEmpty e)
-  | Success !a
+  = ValidationFailure !(NonEmpty e)
+  | ValidationSuccess !a
 
 instance Functor (Validation e) where
-  fmap _ (Failure es) = Failure es
-  fmap f (Success a) = Success (f a)
+  fmap _ (ValidationFailure es) = ValidationFailure es
+  fmap f (ValidationSuccess a) = ValidationSuccess (f a)
 
 instance Applicative (Validation e) where
-  pure = Success
-  Failure es1 <*> b = Failure $ case b of
-    Failure es2 -> es1 <> es2
-    Success _ -> es1
-  Success _ <*> Failure es2 = Failure es2
-  Success f <*> Success a = Success (f a)
+  pure = ValidationSuccess
+  ValidationFailure es1 <*> ValidationFailure es2 = ValidationFailure (es1 <> es2)
+  ValidationFailure es1 <*> ValidationSuccess _ = ValidationFailure es1
+  ValidationSuccess _ <*> ValidationFailure es2 = ValidationFailure es2
+  ValidationSuccess f <*> ValidationSuccess a = ValidationSuccess (f a)
 
 validationFailure :: e -> Validation e a
-validationFailure e = Failure (e :| [])
+validationFailure e = ValidationFailure (e :| [])
 
 class ToReport e where
   toReport :: e -> Report String

@@ -37,12 +37,12 @@ routerosCheck = do
             checkableVocabulary = vocabulary
           }
   case checkScript checkable of
-    Failure problems ->
+    ValidationFailure problems ->
       -- Only for the excerpts diagnose quotes back, and line endings rather
       -- than carriage returns, since dropping one mid-line would move every
       -- column after it.
       dieWithProblems stderr reportedAs (T.unpack (T.replace "\r\n" "\n" script)) problems
-    Success () -> case splitAtWayBackIn reportedAs script of
+    ValidationSuccess () -> case splitAtWayBackIn reportedAs script of
       Nothing ->
         die "routeros-check: nothing wrong with this file and no way back into it either"
       Just (prefix, rest) -> do

@@ -35,13 +35,13 @@ spec = do
       nextToProbe 15 [] `shouldBe` Just (Version 15 0)
 
     it "goes on past one release without an image" $
-      nextToProbe 15 [Found, Missing] `shouldBe` Just (Version 15 2)
+      nextToProbe 15 [ProbeFound, ProbeMissing] `shouldBe` Just (Version 15 2)
 
     it "stops after two releases in a row without one" $
-      nextToProbe 15 [Found, Found, Missing, Missing] `shouldBe` Nothing
+      nextToProbe 15 [ProbeFound, ProbeFound, ProbeMissing, ProbeMissing] `shouldBe` Nothing
 
     it "stops at a minor version with no image at all" $
-      nextToProbe 11 [Missing, Missing] `shouldBe` Nothing
+      nextToProbe 11 [ProbeMissing, ProbeMissing] `shouldBe` Nothing
 
   describe "parseChecksum" $ do
     it "reads the checksum MikroTik publishes" $
@@ -50,11 +50,16 @@ spec = do
 
     it "refuses a checksum of some other file" $
       parseChecksum (Version 21 0) "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17  chr-7.21.img.zip\n"
-        `shouldBe` Left "expected a sha256 of chr-7.21-arm64.img.zip, got \"7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17  chr-7.21.img.zip\""
+        `shouldBe` Left (ChecksumErrorUnexpected (Version 21 0) "7a76d2ea13cea87a63842b9401657e51c886fb7aef452a29d2d231e0d4d57a17  chr-7.21.img.zip")
 
     it "refuses a page that is not a checksum" $
       parseChecksum (Version 21 0) "<html>Not Found</html>"
-        `shouldBe` Left "expected a sha256 of chr-7.21-arm64.img.zip, got \"<html>Not Found</html>\""
+        `shouldBe` Left (ChecksumErrorUnexpected (Version 21 0) "<html>Not Found</html>")
+
+  describe "renderChecksumError" $
+    it "names the file it expected a checksum of, and what it got" $
+      renderChecksumError (ChecksumErrorUnexpected (Version 21 0) "<html>Not Found</html>")
+        `shouldBe` "expected a sha256 of chr-7.21-arm64.img.zip, got \"<html>Not Found</html>\""
 
   describe "parseNewest" $ do
     it "reads every release the way releaseText names it" $
@@ -74,11 +79,16 @@ spec = do
 
     it "refuses anything else" $
       parseNewest "<html>Not Found</html>"
-        `shouldBe` Left "expected a RouterOS 7 release, got \"<html>Not Found</html>\""
+        `shouldBe` Left (NewestErrorNotRouterOS7 "<html>Not Found</html>")
 
     it "refuses RouterOS 6" $
       parseNewest "6.49.10 1793623193"
-        `shouldBe` Left "expected a RouterOS 7 release, got \"6.49.10 1793623193\""
+        `shouldBe` Left (NewestErrorNotRouterOS7 "6.49.10 1793623193")
+
+  describe "renderNewestError" $
+    it "says what it got" $
+      renderNewestError (NewestErrorNotRouterOS7 "<html>Not Found</html>")
+        `shouldBe` "expected a RouterOS 7 release, got \"<html>Not Found</html>\""
 
   describe "renderImages" $
     it "writes what nix/chr-images.json holds" $
