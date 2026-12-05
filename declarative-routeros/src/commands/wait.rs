@@ -16,16 +16,40 @@ pub struct WaitFlags {
 /// promises nothing. No deadline: one that fires half way through a deployment
 /// is worse than waiting.
 pub fn command(flags: WaitFlags) -> Result<(), ssh2::Error> {
-    wait_for(combine_to_session_settings(flags.session))
+    if let Err(complaint) = wait_for(combine_to_session_settings(flags.session), Patience::Forever) {
+        report::fatal("The router did not answer.", &complaint)
+    }
+    Ok(())
 }
 
-pub fn wait_for(session_settings: SessionSettings) -> Result<(), ssh2::Error> {
+/// How long to keep asking a router that has not answered yet.
+#[derive(Clone, Copy)]
+pub enum Patience {
+    Forever,
+    /// A router that rolls itself back when nothing reached it in time has
+    /// stopped being worth waiting for once that time is up.
+    Until(Instant),
+}
+
+impl Patience {
+    fn exhausted(self) -> bool {
+        match self {
+            Patience::Forever => false,
+            Patience::Until(deadline) => Instant::now() > deadline,
+        }
+    }
+}
+
+pub fn wait_for(session_settings: SessionSettings, patience: Patience) -> Result<(), String> {
     let mut attempts = 1;
     loop {
         match answers(&session_settings) {
             Ok(()) => {
                 report::good(&format!("answered after {} attempt{}", attempts, report::plural(attempts)));
                 return Ok(());
+            }
+            Err(complaint) if patience.exhausted() => {
+                return Err(format!("after {} attempts: {}", attempts, complaint))
             }
             Err(complaint) => {
                 // One that prints once looks like one that has hung.
@@ -101,7 +125,11 @@ const RESET_DEADLINE: Duration = Duration::from_secs(15 * 60);
 /// way through.
 /// It removes the file once it has imported it, and keeps it when an import
 /// stopped it, so there is a deadline, far longer than an import takes.
-pub fn wait_for_file_gone(session_settings: &SessionSettings, file_name: &str) -> Result<(), String> {
+pub fn wait_for_file_gone(
+    session_settings: &SessionSettings,
+    file_name: &str,
+    patience: Patience,
+) -> Result<(), String> {
     let asked_at = Instant::now();
     let question = format!(":put [:len [/file find name=\"{}\"]]", file_name);
     let mut attempts = 1;
@@ -122,10 +150,10 @@ pub fn wait_for_file_gone(session_settings: &SessionSettings, file_name: &str) -
                 ));
                 return Ok(());
             }
-            Err(complaint) if asked_at.elapsed() > IMPORT_DEADLINE => {
+            Err(complaint) if asked_at.elapsed() > IMPORT_DEADLINE || patience.exhausted() => {
                 return Err(format!(
-                    "{} minutes after it came up: {}",
-                    IMPORT_DEADLINE.as_secs() / 60,
+                    "{} seconds after it came up: {}",
+                    asked_at.elapsed().as_secs(),
                     complaint
                 ))
             }
@@ -161,7 +189,7 @@ pub fn uptime_over(session: &ssh2::Session) -> Result<Duration, String> {
 
 /// RouterOS writes a duration as weeks and days, then hours, minutes and
 /// seconds: `1w2d03:04:05`, `00:00:34`.
-fn parse_uptime(text: &str) -> Option<Duration> {
+pub fn parse_uptime(text: &str) -> Option<Duration> {
     let mut seconds: u64 = 0;
     let mut rest = text;
     for (unit, length) in [('w', 7 * 24 * 3600), ('d', 24 * 3600)] {

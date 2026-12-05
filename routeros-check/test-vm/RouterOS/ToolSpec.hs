@@ -63,8 +63,10 @@ spec = do
       checkedHalvesOf name = do
         dir <- resolveDir' . fromMaybe "../checked" =<< lookupEnv "ROUTEROS_CHECKED"
         pure (dir </> name)
-  let settingsFor :: Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
-      settingsFor router record prefix rest recordInto = do
+  -- Seconds the router waits to be confirmed before it rolls back, or nothing
+  -- to deploy without that.
+  let settingsWith :: Maybe Integer -> Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
+      settingsWith confirmWithin router record prefix rest recordInto = do
         let file = record </> [relfile|router.json|]
         -- Hands over what it is given, so a test can look it up itself.
         let postflight = record </> [relfile|postflight|]
@@ -89,10 +91,21 @@ spec = do
                 -- What the tool tells a person to run when the router has
                 -- changed: printed, never run, so any command will do.
                 "downloadWith" .= ("declarative-routeros download" :: String),
-                "postflightWith" .= fromAbsFile postflight
+                "postflightWith" .= fromAbsFile postflight,
+                "confirmWithin" .= confirmWithin
               ]
           )
         pure file
+  -- As a deployment is built unless told otherwise.
+  let settingsFor :: Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
+      settingsFor = settingsWith (Just 300)
+  -- What a deployment arms the router with to roll it back, which one that
+  -- was confirmed must not leave behind.
+  let shouldBeDisarmed :: Path Abs Dir -> IO ()
+      shouldBeDisarmed record = do
+        export <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+        when ("declarative-routeros-deadman" `T.isInfixOf` export) $
+          expectationFailure (unlines ["the router is still armed to roll back:", T.unpack export])
   let freePort :: IO PortNumber
       freePort = bracket (socket AF_INET Stream defaultProtocol) close $ \sock -> do
         bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
@@ -251,6 +264,7 @@ spec = do
                 written <- doesFileExist (record </> name)
                 when (not written) $
                   expectationFailure (unwords [fromRelFile name, "was not recorded"])
+            shouldBeDisarmed record
 
         -- A router drops the connection that told it to reset, sometimes before
         -- that connection has said anything, and whatever deployed it can go
@@ -264,7 +278,9 @@ spec = do
               =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
             let prefix = halves </> [relfile|prefix.rsc|]
             let rest = halves </> [relfile|rest.rsc|]
-            settings <- settingsFor router record prefix rest record
+            -- Armed, nothing would be left to confirm it, and it would roll
+            -- back underneath this test.
+            settings <- settingsWith Nothing router record prefix rest record
             environment <- getEnvironment
             let deployment =
                   (proc "declarative-routeros" ["router", "--settings", fromAbsFile settings, "--yes"])
@@ -333,6 +349,127 @@ spec = do
             lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
             when (lookedUpIn /= exportVerbose) $
               expectationFailure "the forced deployment did not record what it looked up"
+
+        -- Nothing a check can see: the file is fine, it just leaves no way in.
+        it "rolls back a deployment that locks out whatever deployed it" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|locks-out.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=drop chain=input comment=locks-out dst-port=22 protocol=tcp"
+                ]
+            settings <-
+              settingsWith
+                (Just 60)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            let recordFiles = [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
+            recordBefore <- mapM (readFileAsUtf8 . (record </>)) recordFiles
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "--yes"]
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it called a router it cannot reach deployed:", output])
+              ExitFailure _ ->
+                when (not ("configuration it had before this deployment" `isInfixOf` output)) $
+                  expectationFailure (unlines ["it stopped without saying the router rolls back:", output])
+            recordAfter <- mapM (readFileAsUtf8 . (record </>)) recordFiles
+            when (recordAfter /= recordBefore) $
+              expectationFailure "it recorded a deployment that was rolled back"
+            -- Locked out, it does not answer, so whatever answers has rolled
+            -- back.
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            withSystemTempDir "routeros-after" $ \recordAfterRollback -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfterRollback])
+              exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+              exportAfter <- readFileAsUtf8 (recordAfterRollback </> [relfile|export.rsc|])
+              -- RouterOS adds objects of its own for a while after it boots, so
+              -- what the router had before has to still be there, rather than
+              -- be all there is.
+              let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
+              when (not (null removed)) $
+                expectationFailure (unlines ("it did not roll back, the router no longer has:" : map T.unpack removed))
+              when ("locks-out" `T.isInfixOf` exportAfter) $
+                expectationFailure (unlines ["it kept the rule that locks it out:", T.unpack exportAfter])
+              shouldBeDisarmed recordAfterRollback
+
+        it "rolls back an import of the second half that locks out whatever imported it" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|locks-out.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=drop chain=input comment=locks-out dst-port=22 protocol=tcp"
+                ]
+            settings <-
+              settingsWith
+                (Just 60)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "import-rest"]
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it called a router it cannot reach imported:", output])
+              ExitFailure _ ->
+                when (not ("configuration it had before this deployment" `isInfixOf` output)) $
+                  expectationFailure (unlines ["it stopped without saying the router rolls back:", output])
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            withSystemTempDir "routeros-after" $ \recordAfterRollback -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfterRollback])
+              exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+              exportAfter <- readFileAsUtf8 (recordAfterRollback </> [relfile|export.rsc|])
+              let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
+              when (not (null removed)) $
+                expectationFailure (unlines ("it did not roll back, the router no longer has:" : map T.unpack removed))
+              when ("locks-out" `T.isInfixOf` exportAfter) $
+                expectationFailure (unlines ["it kept the rule that locks it out:", T.unpack exportAfter])
+              shouldBeDisarmed recordAfterRollback
+
+        it "imports the second half and disarms what would roll it back" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            let rest = record </> [relfile|kept.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=accept chain=input comment=kept"
+                ]
+            settings <-
+              settingsWith
+                (Just 60)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            shouldSucceed "importing the second half"
+              =<< tool ["router", "--settings", fromAbsFile settings, "import-rest"]
+            -- Well past the window, so a router that was left armed has rolled
+            -- back by now, and lost what was imported.
+            threadDelay (180 * 1000 * 1000)
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            shouldSucceed "reading the router afterwards"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            export <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+            when (not ("comment=kept" `T.isInfixOf` export)) $
+              expectationFailure (unlines ["it rolled back an import it had confirmed:", T.unpack export])
+            shouldBeDisarmed record
 
         -- Any way of ending up without a command the file gave will do, and a file
         -- that takes its own rule away again is one the router accepts every

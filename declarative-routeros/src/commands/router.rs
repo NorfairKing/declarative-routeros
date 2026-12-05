@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use serde::Deserialize;
 
-use crate::commands::{apply, download, import};
+use crate::commands::deadman::Deadman;
+use crate::commands::{apply, download};
 use crate::report;
 use crate::session::{contents_of, SessionSettings};
 
@@ -54,6 +55,9 @@ struct Router {
     /// Built from the configuration, which the post-flight compares the record
     /// with.
     postflight_with: PathBuf,
+    /// Seconds the router waits to be confirmed reachable before it rolls
+    /// itself back, or nothing to deploy without that.
+    confirm_within: Option<u64>,
 }
 
 pub fn command(flags: RouterFlags) -> Result<(), ssh2::Error> {
@@ -76,6 +80,7 @@ pub fn command(flags: RouterFlags) -> Result<(), ssh2::Error> {
         report::this_command(),
         flags.settings.display()
     );
+    let deadman = Deadman::from_seconds(router.confirm_within);
     match flags.action.unwrap_or(Action::Apply) {
         Action::Apply => apply::command(
             session,
@@ -98,18 +103,13 @@ pub fn command(flags: RouterFlags) -> Result<(), ssh2::Error> {
                 } else {
                     apply::Staleness::Refuse
                 },
+                deadman,
             },
         ),
         Action::Download => {
             download::command_with(session, download::download_into(&router.record_into))
         }
-        Action::ImportRest => {
-            if import::import_onto(session, import::import_settings_for(&router.rest))? {
-                Ok(())
-            } else {
-                std::process::exit(1)
-            }
-        }
+        Action::ImportRest => apply::import_rest(session, &router.name, &router.rest, deadman),
     }
 }
 
