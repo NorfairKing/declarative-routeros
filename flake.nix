@@ -56,6 +56,10 @@
 
         routeros-deploy-selftest = pkgs.declarative-routeros.deploySelftest;
 
+        # A router rolling itself back after a deployment that locked out
+        # whatever deployed it, end to end.
+        routeros-deadman = pkgs.declarative-routeros.deadmanTest;
+
         # Which RouterOS a vm test boots, decided from the record alone, so this
         # needs no image and no vm.
         chr-for-chassis =
