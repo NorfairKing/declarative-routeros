@@ -28,7 +28,7 @@ after confirming).
 - [x] Step 2: Ask questions
 - [x] Step 3: Propose a plan (approved)
 - [x] Step 4: Implement (vm suite: 14/14 pass)
-- [ ] Step 5: Self-review (round 1)
+- [x] Step 5: Self-review (round 1)
 - [ ] Step 6: Get CI to pass
 - [ ] Step 7: Self-review (round 2)
 - [ ] Step 8: Final CI check

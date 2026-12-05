@@ -38,8 +38,8 @@ fn backup_file() -> String {
     format!("{}.backup", BACKUP)
 }
 
-/// What confirming does not undo once it is too close to the router's own
-/// deadline: the router could already be loading the backup.
+/// How close to the router's own deadline confirming it stops being safe: the
+/// router could already be loading the backup.
 pub const MARGIN: Duration = Duration::from_secs(30);
 
 /// What whatever deployed the router allows on top of the window for the
@@ -126,7 +126,16 @@ pub fn arm(session: &ssh2::Session, deadman: Deadman) -> Result<(), String> {
         Some(arming) => {
             save_backup(session)?;
             try_capture_command_remotely(session, &arming)?;
-            Ok(())
+            // A router that refused it would be deployed onto unguarded, and
+            // then look rolled back when it is confirmed.
+            let answer = try_capture_command_remotely(
+                session,
+                &format!(":put [:len [/system scheduler find name={}]]", ENTRY),
+            )?;
+            match answer.trim() {
+                "1" => Ok(()),
+                other => Err(format!("the router said {:?} about {} after arming it", other, ENTRY)),
+            }
         }
     }
 }
@@ -167,7 +176,17 @@ fn try_confirm(session_settings: &SessionSettings, window: Duration) -> Result<C
     );
     let answer = try_capture_command_remotely(&session, &question)?;
     let (armed_at, now) = match parse_armed(answer.trim())? {
-        Armed::Not => return Ok(Confirmation::RolledBack),
+        // The backup has everything on the router in it, unencrypted, and has
+        // done what it was saved for.
+        Armed::Not => {
+            if let Err(complaint) = try_capture_command_remotely(
+                &session,
+                &format!("/file remove [find name=\"{}\"]", backup_file()),
+            ) {
+                report::warn(&format!("Could not remove {}: {}", backup_file(), complaint));
+            }
+            return Ok(Confirmation::RolledBack);
+        }
         Armed::At { armed_at, now } => (armed_at, now),
     };
     let left = time_left(window, armed_at, now);
