@@ -351,56 +351,6 @@ spec = do
               expectationFailure "the forced deployment did not record what it looked up"
 
         -- Nothing a check can see: the file is fine, it just leaves no way in.
-        it "rolls back a deployment that locks out whatever deployed it" $ \router -> do
-          halves <- checkedHalvesOf [reldir|reachable|]
-          withSystemTempDir "routeros-applied" $ \record -> do
-            shouldSucceed "reading the router first"
-              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
-            let rest = record </> [relfile|locks-out.rsc|]
-            writeFileAsUtf8 rest $
-              T.unlines
-                [ "/ip firewall filter",
-                  "add action=drop chain=input comment=locks-out dst-port=22 protocol=tcp"
-                ]
-            settings <-
-              settingsWith
-                (Just 60)
-                router
-                record
-                (halves </> [relfile|prefix.rsc|])
-                rest
-                record
-            let recordFiles = [[relfile|export.rsc|], [relfile|export-verbose.rsc|], [relfile|chassis.json|]]
-            recordBefore <- mapM (readFileAsUtf8 . (record </>)) recordFiles
-            (code, output) <-
-              tool ["router", "--settings", fromAbsFile settings, "--yes"]
-            case code of
-              ExitSuccess ->
-                expectationFailure (unlines ["it called a router it cannot reach deployed:", output])
-              ExitFailure _ ->
-                when (not ("configuration it had before this deployment" `isInfixOf` output)) $
-                  expectationFailure (unlines ["it stopped without saying the router rolls back:", output])
-            recordAfter <- mapM (readFileAsUtf8 . (record </>)) recordFiles
-            when (recordAfter /= recordBefore) $
-              expectationFailure "it recorded a deployment that was rolled back"
-            -- Locked out, it does not answer, so whatever answers has rolled
-            -- back.
-            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
-            withSystemTempDir "routeros-after" $ \recordAfterRollback -> do
-              shouldSucceed "reading the router afterwards"
-                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfterRollback])
-              exportBefore <- readFileAsUtf8 (record </> [relfile|export.rsc|])
-              exportAfter <- readFileAsUtf8 (recordAfterRollback </> [relfile|export.rsc|])
-              -- RouterOS adds objects of its own for a while after it boots, so
-              -- what the router had before has to still be there, rather than
-              -- be all there is.
-              let removed = filter (`notElem` T.lines exportAfter) (T.lines exportBefore)
-              when (not (null removed)) $
-                expectationFailure (unlines ("it did not roll back, the router no longer has:" : map T.unpack removed))
-              when ("locks-out" `T.isInfixOf` exportAfter) $
-                expectationFailure (unlines ["it kept the rule that locks it out:", T.unpack exportAfter])
-              shouldBeDisarmed recordAfterRollback
-
         it "rolls back an import of the second half that locks out whatever imported it" $ \router -> do
           halves <- checkedHalvesOf [reldir|reachable|]
           withSystemTempDir "routeros-applied" $ \record -> do

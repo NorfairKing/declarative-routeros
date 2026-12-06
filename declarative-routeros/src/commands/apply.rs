@@ -2,12 +2,10 @@ use std::fs;
 use std::io::{stdin, stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
-use std::time::{Duration, Instant};
 
 use crate::commands::deadman::{self, Confirmation, Deadman};
-use crate::commands::import::{import_over, import_settings_for, Imported};
+use crate::commands::import::{import_onto, import_settings_for};
 use crate::commands::reset_into::Then;
-use crate::commands::wait::Patience;
 use crate::commands::{download, preflight, reset_into, settle, wait};
 use crate::report;
 use crate::session::{connect, contents_of, SessionSettings};
@@ -171,36 +169,24 @@ pub fn command(
             apply_settings.deadman,
         ),
     )?;
-    // The router is seen to have reset only once it answers, after its window
-    // started.
-    let watch = watch_from_now(apply_settings.deadman);
-    let patience = watch.patience();
-
     report::step(&format!(
         "connecting to {} and running :put ready until it answers",
         session_settings.router_address
     ));
-    if let Err(complaint) = wait::wait_for(session_settings.clone(), patience) {
-        not_confirmed(&apply_settings.name, &format!("It did not answer in time: {}", complaint));
-    }
+    wait::wait_for(session_settings.clone())?;
 
     if let Then::Import(_) = then {
         report::step("waiting for the router to have imported the rest");
-        if let Err(complaint) =
-            wait::wait_for_file_gone(&session_settings, reset_into::THEN_FILENAME, patience)
-        {
+        if let Err(complaint) = wait::wait_for_file_gone(&session_settings, reset_into::THEN_FILENAME) {
             report::problem(&format!("{} has not finished importing.", apply_settings.name));
             report::detail(&complaint);
             report::detail("Its log says which line stopped it: /log print where topics~\"script\"");
-            match apply_settings.deadman {
-                Deadman::Off => report::detail(&stopped),
-                Deadman::Within(_) => report::detail(ROLLS_BACK),
-            }
+            report::detail(&stopped);
             exit(1);
         }
     }
 
-    confirm(&session_settings, &apply_settings.name, watch);
+    confirm(&session_settings, &apply_settings.name, apply_settings.deadman);
 
     // Reading it back sooner records a router half way through coming up.
     report::step("reading /export until it has no error comments");
@@ -254,105 +240,38 @@ pub fn import_rest(
     rest: &Path,
     deadman: Deadman,
 ) -> Result<(), ssh2::Error> {
-    let session = connect(session_settings.clone())?;
-    if let Deadman::Within(window) = deadman {
+    if let Deadman::Within(_) = deadman {
+        let session = connect(session_settings.clone())?;
         report::step("arming the router to roll back unless it is confirmed");
         if let Err(complaint) = deadman::arm(&session, deadman) {
             report::fatal("Could not arm the router to roll back.", &complaint)
         }
-        // A rule that drops this connection leaves the import waiting on a
-        // router that will not answer it, and that has rolled back by the
-        // time this gives up.
-        session.set_timeout(window.as_millis() as u32);
     }
-    let watch = watch_from_now(deadman);
     report::step("importing the rest");
-    match import_over(&session, import_settings_for(rest)) {
-        Imported::Done => (),
-        Imported::Refused => match deadman {
-            Deadman::Off => exit(1),
-            Deadman::Within(_) => not_confirmed(name, "It refused the file, part way through."),
-        },
-        Imported::Lost(complaint) => match deadman {
-            Deadman::Off => report::fatal("Lost the router while it was importing.", &complaint),
-            // It may yet let itself be confirmed, and if not, this says why.
-            Deadman::Within(_) => {
-                report::detail(&format!("lost the router while it was importing: {}", complaint))
-            }
-        },
+    if !import_onto(session_settings.clone(), import_settings_for(rest))? {
+        exit(1)
     }
-    confirm(&session_settings, name, watch);
+    confirm(&session_settings, name, deadman);
     Ok(())
 }
 
-/// What is left to do about a router told to roll itself back.
-#[derive(Clone, Copy)]
-enum Watch {
-    Unarmed,
-    /// Given up on at `deadline`, after the router has given up on whatever
-    /// deployed it.
-    Armed { window: Duration, deadline: Instant },
-}
-
-/// From now, which has to be after the router's window started.
-fn watch_from_now(deadman: Deadman) -> Watch {
-    match deadman {
-        Deadman::Off => Watch::Unarmed,
-        Deadman::Within(window) => Watch::Armed {
-            window,
-            deadline: Instant::now() + window + deadman::GRACE,
-        },
+fn confirm(session_settings: &SessionSettings, name: &str, deadman: Deadman) {
+    if let Deadman::Off = deadman {
+        return;
     }
-}
-
-impl Watch {
-    fn patience(self) -> Patience {
-        match self {
-            Watch::Unarmed => Patience::Forever,
-            Watch::Armed { deadline, .. } => Patience::Until(deadline),
-        }
-    }
-}
-
-fn confirm(session_settings: &SessionSettings, name: &str, watch: Watch) {
-    let (window, deadline) = match watch {
-        Watch::Unarmed => return,
-        Watch::Armed { window, deadline } => (window, deadline),
-    };
     report::step("confirming the router can be reached, so that it does not roll back");
-    match deadman::confirm(session_settings, window, deadline) {
+    match deadman::confirm(session_settings) {
         Confirmation::Confirmed => report::good("confirmed"),
-        Confirmation::RolledBack => not_confirmed(
-            name,
-            "It came back without what would have rolled it back, which is what rolling back does.",
-        ),
-        Confirmation::TooLate(left) => not_confirmed(
-            name,
-            &format!(
-                "It was reached with {} left, too late to tell it not to.",
-                written_seconds(left)
-            ),
-        ),
-        Confirmation::Unreachable(complaint) => {
-            not_confirmed(name, &format!("It could not be reached in time: {}", complaint))
+        // Its record is left alone, which is what the router went back to.
+        Confirmation::RolledBack => {
+            report::problem(&format!(
+                "{} rolled back to the configuration it had before this deployment.",
+                name
+            ));
+            report::detail("Nothing reached it in time to confirm it.");
+            exit(1)
         }
     }
-}
-
-fn written_seconds(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    format!("{} second{}", seconds, report::plural(seconds as usize))
-}
-
-const ROLLS_BACK: &str =
-    "Nothing confirmed it, so it rolls back to the configuration it had before this deployment.";
-
-/// Its record is left alone, which is what the router goes back to.
-fn not_confirmed(name: &str, why: &str) -> ! {
-    report::problem(&format!("{} was not confirmed.", name));
-    report::detail(why);
-    report::detail(ROLLS_BACK);
-    exit(1)
 }
 
 /// Outside the record, so that a deployment that stops leaves nothing in it,
