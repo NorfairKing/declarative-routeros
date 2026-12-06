@@ -80,11 +80,11 @@ testers.runNixOSTest {
       };
     };
 
-    deployer = {
+    deployer = { pkgs, ... }: {
       networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
         { address = "192.168.99.2"; prefixLength = 24; }
       ];
-      environment.systemPackages = [ declarative-routeros reachable locksOut ];
+      environment.systemPackages = [ declarative-routeros reachable locksOut pkgs.openssh pkgs.sshpass ];
     };
   };
 
@@ -98,6 +98,11 @@ testers.runNixOSTest {
 
     def assert_disarmed(export):
         assert "declarative-routeros-deadman" not in export, export
+
+    # The backup holds everything on the router, secrets and all, unencrypted.
+    def assert_no_backup():
+        count = deployer.succeed("sshpass -p ${password} ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null admin@${address} ':put [:len [/file find name=\"declarative-routeros-rollback.backup\"]]'").strip()
+        assert count == "0", f"{count} rollback backups left on the router"
 
     def wait_for_ssh():
         deployer.wait_until_succeeds("timeout 5 bash -c '</dev/tcp/${address}/22'", timeout=900)
@@ -120,6 +125,7 @@ testers.runNixOSTest {
         export = download("/root/after-reachable")
         assert "add action=accept chain=input" in export, export
         assert_disarmed(export)
+        assert_no_backup()
 
     with subtest("a deployment that locks out whatever deployed it rolls back"):
         download("/root/locks-out")

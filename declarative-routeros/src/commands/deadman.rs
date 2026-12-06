@@ -118,8 +118,8 @@ pub fn confirm(session_settings: &SessionSettings) -> Confirmation {
 fn try_confirm(session_settings: &SessionSettings) -> Result<Confirmation, String> {
     let session = try_probe(session_settings)?;
     let disarming = format!(
-        ":local entry [/system scheduler find name={}]; :if ([:len $entry] = 0) do={{ :put rolled-back }} else={{ /system scheduler remove $entry; :put confirmed }}",
-        ENTRY
+        ":local entry [/system scheduler find name={}]; :if ([:len $entry] = 0) do={{ :put rolled-back }} else={{ /system scheduler remove $entry; /file remove [find name=\"{}.backup\"]; :put confirmed }}",
+        ENTRY, BACKUP
     );
     match try_capture_command_remotely(&session, &disarming)?.trim() {
         "confirmed" => Ok(Confirmation::Confirmed),
