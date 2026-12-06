@@ -7,6 +7,7 @@ use clap::Args;
 use ssh2::Session;
 use tracing::debug;
 
+use crate::commands::deadman::{self, Deadman};
 use crate::commands::preflight::preflight;
 use crate::commands::wait;
 use crate::report;
@@ -23,6 +24,7 @@ pub struct ResetIntoFlags {
 pub struct ResetIntoSettings {
     script_file: PathBuf,
     then: Then,
+    deadman: Deadman,
 }
 
 /// What the router imports by itself once it has run the script it was reset
@@ -37,13 +39,15 @@ pub fn reset_into_settings_for(script_file: &Path) -> ResetIntoSettings {
     ResetIntoSettings {
         script_file: script_file.to_path_buf(),
         then: Then::Nothing,
+        deadman: Deadman::Off,
     }
 }
 
-pub fn reset_into_then_settings_for(script_file: &Path, then: Then) -> ResetIntoSettings {
+pub fn reset_into_then_settings_for(script_file: &Path, then: Then, deadman: Deadman) -> ResetIntoSettings {
     ResetIntoSettings {
         script_file: script_file.to_path_buf(),
         then,
+        deadman,
     }
 }
 
@@ -100,27 +104,38 @@ fn reset_into(reset_into_settings: ResetIntoSettings, session: Session) -> Resul
         // second must not cost it the first.
         // A script stops at the first command that fails, so a router that
         // could not import the first never imports the second onto it.
+        // Armed before either import, so that a router that stops at any line
+        // of either rolls back too.
         Then::Import(then) => {
+            let arming = deadman::arming(reset_into_settings.deadman);
+            if arming.is_some() {
+                // Before the reset, which leaves nothing to roll back to.
+                deadman::save_backup(&session).unwrap_or_else(|complaint| {
+                    report::fatal("Could not save what the router is to roll back to.", &complaint)
+                });
+            }
             upload(
                 &session,
                 Path::new(PREFIX_FILENAME),
                 &contents_of(&reset_into_settings.script_file),
             )?;
             upload(&session, Path::new(THEN_FILENAME), &contents_of(then))?;
-            upload(&session, remote_filename, chained_script().as_bytes())?;
+            upload(&session, remote_filename, chained_script(arming).as_bytes())?;
         }
     }
     reset_into_configuration(session, remote_filename)
 }
 
-fn chained_script() -> String {
-    [
-        format!("/import file-name={}", PREFIX_FILENAME),
-        format!("/import file-name={}", THEN_FILENAME),
-        format!("/file remove [find name=\"{}\"]", THEN_FILENAME),
-    ]
-    .map(|line| format!("{}\n", line))
-    .concat()
+fn chained_script(arming: Option<String>) -> String {
+    arming
+        .into_iter()
+        .chain([
+            format!("/import file-name={}", PREFIX_FILENAME),
+            format!("/import file-name={}", THEN_FILENAME),
+            format!("/file remove [find name=\"{}\"]", THEN_FILENAME),
+        ])
+        .map(|line| format!("{}\n", line))
+        .collect()
 }
 
 fn reset_into_configuration(session: Session, remote_filename: &Path) -> Result<(), ssh2::Error> {
@@ -174,10 +189,15 @@ mod tests {
     #[test]
     fn the_router_removes_what_it_imports_second_only_after_importing_it() {
         assert_eq!(
-            chained_script(),
+            chained_script(None),
             "/import file-name=declarative-routeros-prefix.rsc\n\
              /import file-name=declarative-routeros-then.rsc\n\
              /file remove [find name=\"declarative-routeros-then.rsc\"]\n"
         );
+    }
+
+    #[test]
+    fn the_router_is_armed_before_it_imports_anything() {
+        assert!(chained_script(Some("arm".to_string())).starts_with("arm\n/import"));
     }
 }

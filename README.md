@@ -121,6 +121,15 @@ hand too:
 declarative-routeros preflight --username admin 192.168.88.1 rest.rsc
 ```
 
+A file every check passes can still leave a router nothing can reach, a
+firewall rule that drops ssh for example. So a deployment saves a backup on the
+router before it changes anything, and tells the router to load it unless the
+deployment reaches the router again soon after it comes up with the new
+configuration. The router counts that time itself, so a deployment that cannot
+reach it, or that stops, ends with the router as it was before.
+`confirmWithin` sets how many seconds, five minutes unless it is set, and
+`confirmWithin = null` turns this off.
+
 If a deployment stops half way, the two halves of it are commands of their own,
 told the same router:
 
