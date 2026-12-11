@@ -3,6 +3,8 @@ use std::io::{stdin, stdout, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 
+use crate::commands::deadman::{self, Confirmation, Deadman};
+use crate::commands::import::{import_onto, import_settings_for};
 use crate::commands::reset_into::Then;
 use crate::commands::{download, preflight, reset_into, settle, wait};
 use crate::report;
@@ -27,6 +29,7 @@ pub struct ApplySettings {
     pub invocation: String,
     pub asking: Asking,
     pub staleness: Staleness,
+    pub deadman: Deadman,
 }
 
 pub enum Asking {
@@ -160,7 +163,11 @@ pub fn command(
     });
     reset_into::command_with(
         session_settings.clone(),
-        reset_into::reset_into_then_settings_for(&apply_settings.prefix, then.clone()),
+        reset_into::reset_into_then_settings_for(
+            &apply_settings.prefix,
+            then.clone(),
+            apply_settings.deadman,
+        ),
     )?;
 
     report::step(&format!(
@@ -175,10 +182,18 @@ pub fn command(
             report::problem(&format!("{} has not finished importing.", apply_settings.name));
             report::detail(&complaint);
             report::detail("Its log says which line stopped it: /log print where topics~\"script\"");
+            if let Deadman::Within(window) = apply_settings.deadman {
+                report::detail(&format!(
+                    "Nothing confirmed it, so it rolls back to the configuration it had before this deployment {} seconds after it came up, if it has not already.",
+                    window.as_secs()
+                ));
+            }
             report::detail(&stopped);
             exit(1);
         }
     }
+
+    confirm(&session_settings, &apply_settings.name, apply_settings.deadman);
 
     // Reading it back sooner records a router half way through coming up.
     report::step("reading /export until it has no error comments");
@@ -222,6 +237,48 @@ pub fn command(
     }
     report::good("recorded");
     Ok(())
+}
+
+/// The second half onto the router as it is, which is what a deployment that
+/// stopped half way needs, and which can lock you out as well as a reset can.
+pub fn import_rest(
+    session_settings: SessionSettings,
+    name: &str,
+    rest: &Path,
+    deadman: Deadman,
+) -> Result<(), ssh2::Error> {
+    if let Deadman::Within(_) = deadman {
+        let session = connect(session_settings.clone())?;
+        report::step("arming the router to roll back unless it is confirmed");
+        if let Err(complaint) = deadman::arm(&session, deadman) {
+            report::fatal("Could not arm the router to roll back.", &complaint)
+        }
+    }
+    report::step("importing the rest");
+    if !import_onto(session_settings.clone(), import_settings_for(rest))? {
+        exit(1)
+    }
+    confirm(&session_settings, name, deadman);
+    Ok(())
+}
+
+fn confirm(session_settings: &SessionSettings, name: &str, deadman: Deadman) {
+    if let Deadman::Off = deadman {
+        return;
+    }
+    report::step("confirming the router can be reached, so that it does not roll back");
+    match deadman::confirm(session_settings) {
+        Confirmation::Confirmed => report::good("confirmed"),
+        // Its record is left alone, which is what the router went back to.
+        Confirmation::RolledBack => {
+            report::problem(&format!(
+                "{} rolled back to the configuration it had before this deployment.",
+                name
+            ));
+            report::detail("Nothing reached it in time to confirm it.");
+            exit(1)
+        }
+    }
 }
 
 /// Outside the record, so that a deployment that stops leaves nothing in it,

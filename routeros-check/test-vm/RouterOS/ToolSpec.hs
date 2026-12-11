@@ -28,6 +28,7 @@ import System.IO
 import System.Process
 import System.Timeout (timeout)
 import Test.Syd
+import Text.Read (readMaybe)
 
 spec :: Spec
 spec = do
@@ -63,8 +64,10 @@ spec = do
       checkedHalvesOf name = do
         dir <- resolveDir' . fromMaybe "../checked" =<< lookupEnv "ROUTEROS_CHECKED"
         pure (dir </> name)
-  let settingsFor :: Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
-      settingsFor router record prefix rest recordInto = do
+  -- Seconds the router waits to be confirmed before it rolls back, or nothing
+  -- to deploy without that.
+  let settingsWith :: Maybe Integer -> Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
+      settingsWith confirmWithin router record prefix rest recordInto = do
         let file = record </> [relfile|router.json|]
         -- Hands over what it is given, so a test can look it up itself.
         let postflight = record </> [relfile|postflight|]
@@ -89,10 +92,72 @@ spec = do
                 -- What the tool tells a person to run when the router has
                 -- changed: printed, never run, so any command will do.
                 "downloadWith" .= ("declarative-routeros download" :: String),
-                "postflightWith" .= fromAbsFile postflight
+                "postflightWith" .= fromAbsFile postflight,
+                "confirmWithin" .= confirmWithin
               ]
           )
         pure file
+  -- As a deployment is built unless told otherwise.
+  let settingsFor :: Router -> Path Abs Dir -> Path Abs File -> Path Abs File -> Path Abs Dir -> IO (Path Abs File)
+      settingsFor = settingsWith (Just 300)
+  -- What a deployment arms the router with to roll it back, which one that
+  -- was confirmed must not leave behind.
+  let shouldBeDisarmed :: Path Abs Dir -> IO ()
+      shouldBeDisarmed record = do
+        export <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+        when ("declarative-routeros-deadman" `T.isInfixOf` export) $
+          expectationFailure (unlines ["the router is still armed to roll back:", T.unpack export])
+  -- An export starts with when it was made.
+  let configurationIn :: Path Abs Dir -> IO [T.Text]
+      configurationIn record =
+        dropWhile ("#" `T.isPrefixOf`) . T.lines <$> readFileAsUtf8 (record </> [relfile|export.rsc|])
+  -- What the router answers, or Nothing while it does not.
+  let askRouter :: Router -> String -> IO (Maybe T.Text)
+      askRouter router command = do
+        let asked =
+              proc
+                "sshpass"
+                [ "-p",
+                  "vmtest-password",
+                  "ssh",
+                  "-o",
+                  "StrictHostKeyChecking=no",
+                  "-o",
+                  "UserKnownHostsFile=/dev/null",
+                  "-o",
+                  "ConnectTimeout=5",
+                  "-p",
+                  show (routerPort router),
+                  "admin@127.0.0.1",
+                  command
+                ]
+        answered <- timeout (20 * 1000 * 1000) (readCreateProcessWithExitCode asked "")
+        pure $ case answered of
+          Just (ExitSuccess, out, _) -> Just (T.strip (T.pack out))
+          _ -> Nothing
+  -- A deployment stopped right after it has told the router to reset, which
+  -- leaves the rest of it to the router.
+  let deployUntilTheReset :: Path Abs File -> IO ()
+      deployUntilTheReset settings = do
+        environment <- getEnvironment
+        let deployment =
+              (proc "declarative-routeros" ["router", "--settings", fromAbsFile settings, "--yes"])
+                { std_out = CreatePipe,
+                  env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
+                }
+        bracket (createProcess deployment) cleanupProcess $ \case
+          (_, Just fromDeployment, _, deploying) -> do
+            let untilTheReset = do
+                  line <- TIO.hGetLine fromDeployment
+                  TIO.putStrLn line
+                  when (not ("waiting for the router to have reset" `T.isInfixOf` line)) untilTheReset
+            reset <- timeout (20 * 60 * 1000 * 1000) untilTheReset
+            when (reset /= Just ()) $
+              expectationFailure "the deployment never said it had told the router to reset"
+            terminateProcess deploying
+            _ <- waitForProcess deploying
+            pure ()
+          _ -> expectationFailure "the deployment started without the pipe it was asked for"
   let freePort :: IO PortNumber
       freePort = bracket (socket AF_INET Stream defaultProtocol) close $ \sock -> do
         bind sock (SockAddrInet 0 (tupleToHostAddress (127, 0, 0, 1)))
@@ -251,6 +316,7 @@ spec = do
                 written <- doesFileExist (record </> name)
                 when (not written) $
                   expectationFailure (unwords [fromRelFile name, "was not recorded"])
+            shouldBeDisarmed record
 
         -- A router drops the connection that told it to reset, sometimes before
         -- that connection has said anything, and whatever deployed it can go
@@ -264,26 +330,10 @@ spec = do
               =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
             let prefix = halves </> [relfile|prefix.rsc|]
             let rest = halves </> [relfile|rest.rsc|]
-            settings <- settingsFor router record prefix rest record
-            environment <- getEnvironment
-            let deployment =
-                  (proc "declarative-routeros" ["router", "--settings", fromAbsFile settings, "--yes"])
-                    { std_out = CreatePipe,
-                      env = Just (environment <> [("ROUTEROS_SSH_PASSWORD", "vmtest-password")])
-                    }
-            bracket (createProcess deployment) cleanupProcess $ \case
-              (_, Just fromDeployment, _, deploying) -> do
-                let untilTheReset = do
-                      line <- TIO.hGetLine fromDeployment
-                      TIO.putStrLn line
-                      when (not ("waiting for the router to have reset" `T.isInfixOf` line)) untilTheReset
-                reset <- timeout (20 * 60 * 1000 * 1000) untilTheReset
-                when (reset /= Just ()) $
-                  expectationFailure "the deployment never said it had told the router to reset"
-                terminateProcess deploying
-                _ <- waitForProcess deploying
-                pure ()
-              _ -> expectationFailure "the deployment started without the pipe it was asked for"
+            -- Armed, nothing would be left to confirm it, and it would roll
+            -- back underneath this test.
+            settings <- settingsWith Nothing router record prefix rest record
+            deployUntilTheReset settings
             shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
             asked <- concat <$> mapM (\file -> entriesIn (Abs file) <$> readFileAsUtf8 file) [prefix, rest]
             -- The router may still be importing when it first answers.
@@ -333,6 +383,165 @@ spec = do
             lookedUpIn <- readFileAsUtf8 (record </> [relfile|looked-up-in.rsc|])
             when (lookedUpIn /= exportVerbose) $
               expectationFailure "the forced deployment did not record what it looked up"
+
+        -- Nothing a check can see: the file is fine, it just leaves no way in.
+        it "rolls back an import of the second half that locks out whatever imported it" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|locks-out.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=drop chain=input comment=locks-out dst-port=22 protocol=tcp"
+                ]
+            settings <-
+              settingsWith
+                (Just 60)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            (code, output) <-
+              tool ["router", "--settings", fromAbsFile settings, "import-rest"]
+            case code of
+              ExitSuccess ->
+                expectationFailure (unlines ["it called a router it cannot reach imported:", output])
+              ExitFailure _ ->
+                when (not ("configuration it had before this deployment" `isInfixOf` output)) $
+                  expectationFailure (unlines ["it stopped without saying the router rolls back:", output])
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            withSystemTempDir "routeros-after" $ \recordAfterRollback -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfterRollback])
+              configurationBefore <- configurationIn record
+              configurationIn recordAfterRollback `shouldReturn` configurationBefore
+
+        it "imports the second half and disarms what would roll it back" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            let rest = record </> [relfile|kept.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=accept chain=input comment=kept"
+                ]
+            settings <-
+              settingsWith
+                (Just 60)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            shouldSucceed "importing the second half"
+              =<< tool ["router", "--settings", fromAbsFile settings, "import-rest"]
+            -- Well past the window, so a router that was left armed has rolled
+            -- back by now, and lost what was imported.
+            threadDelay (180 * 1000 * 1000)
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            shouldSucceed "reading the router afterwards"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            export <- readFileAsUtf8 (record </> [relfile|export.rsc|])
+            when (not ("comment=kept" `T.isInfixOf` export)) $
+              expectationFailure (unlines ["it rolled back an import it had confirmed:", T.unpack export])
+            shouldBeDisarmed record
+
+        -- A script stops at the first command that fails, so a router armed
+        -- only after the second half would never be armed by one that fails.
+        it "rolls back a deployment whose second half locks it out and then fails" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|fails.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=drop chain=input comment=locks-out dst-port=22 protocol=tcp",
+                  ":error \"half way\""
+                ]
+            settings <-
+              settingsWith
+                (Just 60)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            -- What it does after the reset is wait for a second half that never
+            -- finishes, and only the router decides whether it rolls back.
+            deployUntilTheReset settings
+            shouldSucceed "waiting for the router" =<< tool (["wait"] <> reach router)
+            withSystemTempDir "routeros-after" $ \recordAfterRollback -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfterRollback])
+              configurationBefore <- configurationIn record
+              configurationIn recordAfterRollback `shouldReturn` configurationBefore
+
+        -- A deployment can stop for any reason at all once the router has
+        -- reset, and the configuration may be fine: it rolls back all the
+        -- same, but not before the window is over.
+        it "rolls back a deployment that stops after the reset, once its window is over" $ \router -> do
+          halves <- checkedHalvesOf [reldir|reachable|]
+          withSystemTempDir "routeros-applied" $ \record -> do
+            shouldSucceed "reading the router first"
+              =<< tool (["download"] <> reach router <> ["--into", fromAbsDir record])
+            let rest = record </> [relfile|interrupted.rsc|]
+            writeFileAsUtf8 rest $
+              T.unlines
+                [ "/ip firewall filter",
+                  "add action=accept chain=input comment=interrupted"
+                ]
+            settings <-
+              settingsWith
+                (Just 90)
+                router
+                record
+                (halves </> [relfile|prefix.rsc|])
+                rest
+                record
+            deployUntilTheReset settings
+            -- The router's own uptime, because the countdown counts that.
+            let restAndUptime :: IO (Maybe (Bool, Int))
+                restAndUptime = do
+                  answer <- askRouter router ":put ([:len [/ip firewall filter find comment=interrupted]] . \",\" . [/system resource get uptime])"
+                  pure $ case T.splitOn "," <$> answer of
+                    Just [rules, uptime] -> do
+                      count <- readMaybe (T.unpack rules) :: Maybe Int
+                      seconds <- mapM (readMaybe . T.unpack) (T.splitOn ":" uptime)
+                      case seconds of
+                        [hours, minutes, secs] -> Just (count > 0, hours * 3600 + minutes * 60 + secs)
+                        _ -> Nothing
+                    _ -> Nothing
+            -- The longest the router was up with the rest, once the rest is
+            -- gone again.
+            let untilRolledBack :: Maybe Int -> Int -> IO Int
+                untilRolledBack longest attemptsLeft
+                  | attemptsLeft <= 0 =
+                      expectationFailure (unwords ["it did not roll back; it was last seen with the rest at", maybe "no" show longest, "seconds of uptime"])
+                  | otherwise = do
+                      looked <- restAndUptime
+                      let next :: Maybe Int -> IO Int
+                          next seen = do
+                            threadDelay (1000 * 1000)
+                            untilRolledBack seen (attemptsLeft - 1)
+                      case (looked, longest) of
+                        (Just (True, uptime), _) -> next (Just uptime)
+                        (Just (False, _), Just seconds) -> pure seconds
+                        _ -> next longest
+            longest <- untilRolledBack Nothing 900
+            -- The countdown starts once the router is up, so it ends no sooner
+            -- than the whole window into its uptime, give or take one look.
+            when (longest < 80) $
+              expectationFailure (unwords ["it rolled back after", show longest, "seconds of uptime"])
+            withSystemTempDir "routeros-after" $ \recordAfterRollback -> do
+              shouldSucceed "reading the router afterwards"
+                =<< tool (["download"] <> reach router <> ["--into", fromAbsDir recordAfterRollback])
+              configurationBefore <- configurationIn record
+              configurationIn recordAfterRollback `shouldReturn` configurationBefore
 
         -- Any way of ending up without a command the file gave will do, and a file
         -- that takes its own rule away again is one the router accepts every

@@ -39,6 +39,11 @@
 , address
 , username
 , port ? 22
+  # Seconds the router waits, from when it comes back up after the reset, for
+  # the deployment to reach it again, before it rolls itself back to the
+  # configuration it had before. Importing the configuration counts against
+  # it. Null deploys without that.
+, confirmWithin ? 300
 }:
 let
   # The checker writes no halves for a file it has anything to say about.
@@ -93,7 +98,7 @@ let
   '';
 
   settings = writeText "${name}-router.json" (builtins.toJSON {
-    inherit name username address port;
+    inherit name username address port confirmWithin;
     prefix = "${checked}/prefix.rsc";
     rest = "${checked}/rest.rsc";
     checkedAgainst = export;

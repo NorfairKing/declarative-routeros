@@ -59,6 +59,12 @@ final: prev: {
           routeros-deploy-for = deployFor;
         };
 
+        deadmanTest = final.callPackage ./deadman-test.nix {
+          declarative-routeros = tool;
+          routeros-deploy-for = deployFor;
+          routeros-vmtest-for = vmtestFor;
+        };
+
         vmtestSelftest = final.callPackage ./vmtest-selftest.nix {
           declarative-routeros = tool;
           routeros-vmtest-for = vmtestFor;

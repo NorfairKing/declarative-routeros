@@ -14,6 +14,11 @@ set memory       $env(VMTEST_MEMORY)
 set sshport      $env(VMTEST_SSHPORT)
 set hold         $env(VMTEST_HOLD)
 
+# A tap device of the host's for the second interface, so that something on a
+# real network can reach the router there, as it reaches a router it deploys.
+set tap ""
+if {[info exists env(VMTEST_TAP)]} { set tap $env(VMTEST_TAP) }
+
 set PW "vmtest-password"
 set timeout 900
 set errors {}
@@ -123,6 +128,8 @@ for {set i 0} {$i < [llength $interfaces]} {incr i} {
     } else {
       lappend args "-netdev" "user,id=n0,tftp=$tftpdir"
     }
+  } elseif {$i == 1 && $tap ne ""} {
+    lappend args "-netdev" "tap,id=n$i,ifname=$tap,script=no,downscript=no"
   } else {
     # A network each would mean a dhcp server each, and then which interface the
     # router is addressed on is a race.

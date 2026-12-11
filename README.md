@@ -121,6 +121,10 @@ hand too:
 declarative-routeros preflight --username admin 192.168.88.1 rest.rsc
 ```
 
+The deployment uses a dead man's switch reset mechanism to roll back if the
+deployment is not confirmed in time. Configure this time using `confirmWithin`
+(in seconds, 300 by default), or turn it off with `confirmWithin = null`.
+
 If a deployment stops half way, the two halves of it are commands of their own,
 told the same router:
 

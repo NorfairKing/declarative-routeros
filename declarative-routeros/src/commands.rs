@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod deadman;
 pub mod download;
 pub mod import;
 pub mod preflight;
