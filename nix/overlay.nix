@@ -43,19 +43,28 @@ final: prev: {
         routeros-vmtest-for = vmtestFor;
       };
       checkedFor = final.callPackage ./checked-for.nix { inherit routeros-check; };
+      deploytestFor = final.callPackage ./deploytest-for.nix {
+        declarative-routeros = tool;
+        routeros-vmtest-for = vmtestFor;
+      };
       deployFor = final.callPackage ./deploy-for.nix {
         declarative-routeros = tool;
         inherit routeros-check;
         routeros-checked-for = checkedFor;
         routeros-vmtest-check-for = vmtestCheckFor;
+        routeros-deploytest-for = deploytestFor;
       };
     in
     tool.overrideAttrs (old: {
       passthru = (old.passthru or { }) // {
         chr = chrs.default;
-        inherit chrs routeros-check checkedFor vmtestFor vmtestCheckFor vmtestRefusalFor deployFor;
+        inherit chrs routeros-check checkedFor vmtestFor vmtestCheckFor vmtestRefusalFor deploytestFor deployFor;
 
         deploySelftest = final.callPackage ./deploy-selftest.nix {
+          routeros-deploy-for = deployFor;
+        };
+
+        deploytestSelftest = final.callPackage ./deploytest-selftest.nix {
           routeros-deploy-for = deployFor;
         };
 

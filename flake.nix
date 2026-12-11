@@ -60,6 +60,10 @@
         # whatever deployed it, end to end.
         routeros-deadman = pkgs.declarative-routeros.deadmanTest;
 
+        # Two deployments from another machine onto a vm, which every
+        # deployment waits for with its own configuration.
+        routeros-deploytest = pkgs.declarative-routeros.deploytestSelftest;
+
         # Which RouterOS a vm test boots, decided from the record alone, so this
         # needs no image and no vm.
         chr-for-chassis =

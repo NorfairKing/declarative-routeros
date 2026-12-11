@@ -6,6 +6,7 @@
 , routeros-check
 , routeros-checked-for
 , routeros-vmtest-check-for
+, routeros-deploytest-for
 }:
 # One router's deployment: the tool, told which router. Everything it does is in
 # ../declarative-routeros/src/commands.
@@ -44,6 +45,11 @@
   # configuration it had before. Importing the configuration counts against
   # it. Null deploys without that.
 , confirmWithin ? 300
+  # Which interface of the chassis this is deployed from, and the IPv4 address
+  # the deploying machine has there, as {interface, ipv4 = {address,
+  # prefixLength}}.
+  # The deployment test plugs a machine in there and deploys from it.
+, deployFrom
 }:
 let
   # The checker writes no halves for a file it has anything to say about.
@@ -97,24 +103,51 @@ let
       --add-flags ${lib.escapeShellArg "--configuration ${checked}/configuration.rsc"}
   '';
 
-  settings = writeText "${name}-router.json" (builtins.toJSON {
-    inherit name username address port confirmWithin;
-    prefix = "${checked}/prefix.rsc";
+  settingsWith = { prefix, recordInto }: writeText "${name}-router.json" (builtins.toJSON {
+    inherit name username address port confirmWithin prefix recordInto;
     rest = "${checked}/rest.rsc";
     checkedAgainst = export;
-    recordInto = record;
     # A whole command rather than something to assemble: this is what a
     # deployment that found the router changed sends you to.
     downloadWith = lib.getExe downloadCommand;
     postflightWith = lib.getExe postflightCheck;
   });
+
+  settings = settingsWith {
+    prefix = "${checked}/prefix.rsc";
+    recordInto = record;
+  };
+
+  # [check:tag ChassisNames] A vm calls its interfaces ether1..etherN whatever
+  # it stands in for, and every reset names them that way again, so the half
+  # a deployment resets into names them after the chassis first.
+  # Only in the test: the router itself has its own names to come back with.
+  renamedPrefix = writeText "${name}-deploytest-prefix.rsc" (lib.concatStrings [
+    "/interface ethernet\n"
+    (lib.concatStrings (lib.imap1
+      (i: want: lib.optionalString (want != "ether${toString i}")
+        "set [ find default-name=ether${toString i} ] name=${want}\n")
+      (builtins.fromJSON (builtins.readFile chassis)).interfaces))
+    (builtins.readFile "${checked}/prefix.rsc")
+  ]);
+
+  # Not run before itself: it runs the deployment, with the halves it deploys
+  # to a vm in place of the router's own.
+  deploytested = routeros-deploytest-for {
+    inherit name chassis address username port deployFrom;
+    prefix = renamedPrefix;
+    settings = settingsWith {
+      prefix = renamedPrefix;
+      recordInto = "record";
+    };
+  };
 in
 commandFor {
   flags = [ "router" "--settings" "${settings}" ];
   description = "Apply ${name}'s configuration, in the two halves that keep it reachable";
-  afterChecks = [ vmtested ];
+  afterChecks = [ vmtested deploytested ];
   passthru = {
-    inherit checked vmtested;
+    inherit checked vmtested deploytested settings;
 
     download = downloadCommand;
 
@@ -144,7 +177,7 @@ commandFor {
       suffix = "-import-rest";
       flags = [ "router" "--settings" "${settings}" "import-rest" ];
       description = "Import the second half onto ${name} as it is, without resetting it";
-      afterChecks = [ vmtested ];
+      afterChecks = [ vmtested deploytested ];
     };
   };
 }

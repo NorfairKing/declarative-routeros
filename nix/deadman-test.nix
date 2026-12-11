@@ -24,6 +24,10 @@ let
     export = examples + "/export.rsc";
     record = name;
     username = "admin";
+    deployFrom = {
+      interface = "ether2";
+      ipv4 = { address = "192.168.99.2"; prefixLength = 24; };
+    };
     # Short, because the test waits it out, and long enough for an emulated
     # router to import the rest inside it.
     confirmWithin = 90;
@@ -40,6 +44,11 @@ let
   });
 
   withPassword = command: "ROUTEROS_SSH_PASSWORD=${password} ${command}";
+
+  # By its settings rather than its command, which waits for a deployment test
+  # that a configuration that locks out whatever deployed it fails, as it
+  # should.
+  deploy = deployment: withPassword "declarative-routeros router --settings ${deployment.settings} --yes --force";
 in
 testers.runNixOSTest {
   name = "routeros-deadman";
@@ -85,7 +94,7 @@ testers.runNixOSTest {
       networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
         { address = "192.168.99.2"; prefixLength = 24; }
       ];
-      environment.systemPackages = [ declarative-routeros reachable locksOut noRest pkgs.openssh pkgs.sshpass ];
+      environment.systemPackages = [ declarative-routeros pkgs.openssh pkgs.sshpass ];
     };
   };
 
@@ -121,13 +130,13 @@ testers.runNixOSTest {
     # be told apart by.
     with subtest("a deployment with nothing to import after the reset is confirmed"):
         download("/root/no-rest")
-        deployer.succeed("cd /root && ${withPassword "deploy-no-rest --yes --force"}")
+        deployer.succeed("cd /root && ${deploy noRest}")
         assert_disarmed(download("/root/after-no-rest"))
         assert_no_backup()
 
     with subtest("a deployment that keeps the router reachable is confirmed, and stays"):
         download("/root/reachable")
-        deployer.succeed("cd /root && ${withPassword "deploy-reachable --yes --force"}")
+        deployer.succeed("cd /root && ${deploy reachable}")
         # Past the window, which a router that was not confirmed would have
         # rolled back at.
         time.sleep(150)
@@ -143,7 +152,7 @@ testers.runNixOSTest {
     with subtest("a deployment that locks out whatever deployed it rolls back"):
         download("/root/locks-out")
         before = deployer.succeed("cat /root/locks-out/*")
-        status, output = deployer.execute("cd /root && ${withPassword "deploy-locks-out --yes --force"} 2>&1")
+        status, output = deployer.execute("cd /root && ${deploy locksOut} 2>&1")
         print(output)
         assert status != 0, "it called a router it cannot reach deployed"
         assert "configuration it had before this deployment" in output, "it stopped without saying the router rolls back"

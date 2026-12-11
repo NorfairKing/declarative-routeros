@@ -16,6 +16,10 @@ let
     record = "selftest";
     address = "192.168.88.1";
     username = "admin";
+    deployFrom = {
+      interface = "ether2";
+      ipv4 = { address = "192.168.88.2"; prefixLength = 24; };
+    };
   };
 
   # The checker refuses this file, so nothing built from it can be built. What
